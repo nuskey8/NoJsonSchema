@@ -342,7 +342,7 @@ public sealed class TypeGraphBuilder
         var identifier = NameFactory.ToTypeIdentifier(hint);
         if (schema.AnyOf.Count > 0 && (identifier is "Value" or "HasValue" or "TryGetValue"
             || (identifier.StartsWith("FromCase", StringComparison.Ordinal)
-                && int.TryParse(identifier.AsSpan()[8..], out var index) && index > 0 && index <= schema.AnyOf.Count)))
+                && int.TryParse(identifier.Substring(8), out var index) && index > 0 && index <= schema.AnyOf.Count)))
             hint = identifier + "Union";
         return names.MakeUniqueTypeName(hint);
     }
