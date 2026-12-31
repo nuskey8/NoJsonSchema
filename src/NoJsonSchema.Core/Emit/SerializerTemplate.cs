@@ -37,6 +37,22 @@ internal static class IsExternalInit { }
 #endif
 """;
 
+    public const string Optional = """
+public readonly struct Optional<T>
+{
+    public bool IsSpecified { get; }
+    public T Value { get; }
+
+    public Optional(T value)
+    {
+        IsSpecified = true;
+        Value = value;
+    }
+
+    public static implicit operator Optional<T>(T value) => new(value);
+}
+""";
+
     public const string SharedDefinitions = """
 public sealed class NoJsonSerializerOptions
 {

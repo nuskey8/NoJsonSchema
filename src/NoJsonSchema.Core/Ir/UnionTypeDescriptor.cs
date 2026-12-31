@@ -8,7 +8,7 @@ public sealed record UnionTypeDescriptor : TypeDescriptor
 
 public sealed record UnionCase(string Name, TypeRef? Type)
 {
-    internal (string Key, string Value)? Tag { get; init; }
+    internal IReadOnlyList<(string Key, string Value)> Tags { get; init; } = [];
     internal IReadOnlyList<(string Key, string Value)> ExcludedTags { get; init; } = [];
     internal bool IsFallback { get; init; }
 }
