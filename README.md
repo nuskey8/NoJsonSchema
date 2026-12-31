@@ -305,6 +305,21 @@ NoJsonSchema intentionally supports the schema features most common in SDK-style
 
 `format` strings the IR doesn't recognise fall back to the base type (e.g. unknown `string` format → `string`).
 
+### Optional nullable properties
+
+A property that can be omitted and explicitly set to JSON `null` uses a generated
+`Optional<T?>`. For example, an optional nullable string called `title` has three states.
+
+| C# initializer | JSON | `Title.IsSpecified` |
+|---|---|---|
+| Omit `Title` or use `Title = default` | `{}` | `false` |
+| `Title = null` | `{"title":null}` | `true` |
+| `Title = "new"` | `{"title":"new"}` | `true` |
+
+Read `Title.Value` after checking `Title.IsSpecified`. Explicit nulls survive
+`SkipNullProperties`. Required nullable properties are always written.
+Regenerating an existing model can change a property from `string?` to `Optional<string?>`.
+
 ### Combining schemas
 
 The generator applies sibling type and property declarations to each `anyOf` alternative.
@@ -319,6 +334,10 @@ in the object. A missing or unknown discriminator lets the reader try the next
 alternative. To remove `null` from a nullable type, combine its reference with
 `{"not":{"type":"null"}}` in an `allOf`.
 
+Tagged inline types use the tag value followed by the union name. For example,
+`agent_message_chunk` in `SessionUpdate` generates `AgentMessageChunkSessionUpdate`.
+Untagged cases can still use ordinal names. Name collisions can add numeric suffixes.
+
 For object choices, a required string `const` can select a branch, including inline
 `oneOf` branches that extend a local reference through `allOf`. Readers rank ambiguous
 matches by counting unknown properties, missing required properties on the candidate
@@ -330,6 +349,20 @@ of missing required properties and do not enforce every JSON Schema constraint,
 including general `const` checks, patterns and numeric bounds. Compositions involving unsupported
 keywords such as other forms of `not` or conditional schemas can fail generation. The generator
 rejects non-consuming cycles and limits intersection expansion to 4,096 alternatives.
+
+### Agent Client Protocol
+
+Run `sh tests/Acp/test.sh` with the .NET 10 SDK and curl to download the pinned
+[ACP v1 and v2 schemas](https://github.com/agentclientprotocol/agent-client-protocol/tree/507bb6e52d209f2e923ac27493478d4661b2fb1b/schema),
+generate both namespaces in a temporary directory and round-trip example messages
+with both `Class` and `Record` models and the `required` modifier enabled.
+The test covers JSON-RPC envelopes, initialization, prompts, streamed updates, success and
+error responses, nested `_meta` values and an unknown v2 content type.
+
+Use `Root` for an envelope or a specific payload type such as `PromptRequest` when
+the method is known. The v2 conditional envelope rules are validation-only and
+are skipped during type generation. The reader does not enforce method-to-params
+correspondence or correlate responses with pending requests.
 
 ## Generated output
 
