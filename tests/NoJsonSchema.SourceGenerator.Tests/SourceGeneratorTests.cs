@@ -20,6 +20,21 @@ public class SourceGeneratorTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Generator_ResolvesSingleReferenceAllOfWithinNestedAnyOf()
+    {
+        const string schema = """
+            {"$defs":{
+              "AgentRequest":{"type":"object","properties":{"params":{"anyOf":[{"anyOf":[{"allOf":[{"$ref":"#/$defs/Permission"}]}]},{"type":"null"}]}}},
+              "Permission":{"type":"object","properties":{"message":{"type":"string"}}}
+            }}
+            """;
+        var (assembly, diagnostics, _) = GeneratorHarness.Run(schema);
+        Assert.Empty(diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error));
+        Assert.NotNull(assembly?.GetType("Generated.AgentRequest"));
+        Assert.NotNull(assembly?.GetType("Generated.Permission"));
+    }
+
+    [Fact]
     public void Generator_PicksUpAdditionalJsonFile_AndProducesCompilableTypes()
     {
         const string schema = """

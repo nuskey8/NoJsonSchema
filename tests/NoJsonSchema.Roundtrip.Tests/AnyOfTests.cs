@@ -402,6 +402,96 @@ public class AnyOfTests
     }
 
     [Fact]
+    public void NestedAnyOf_WithSingleReferenceAllOf_RoundTripsAndIncludesDependencies()
+    {
+        const string schema = """
+            {"$defs":{
+              "AgentRequest":{"type":"object","properties":{
+                "params":{"anyOf":[{"anyOf":[{"title":"Permission","x-description":"annotation","allOf":[{"$ref":"#/$defs/Permission"}]}]},{"type":"null"}]}
+              }},
+              "Permission":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}
+            }}
+            """;
+        var assembly = Compile(schema, new GenerationOptions
+        {
+            Namespace = "AnyOf", UseUnion = false, IncludedTypes = ["AgentRequest"],
+        });
+        const string json = "{\"params\":{\"message\":\"hello\"}}";
+        Assert.Equal(json, Write(assembly, "AgentRequest", Read(assembly, "AgentRequest", json)));
+    }
+
+    [Fact]
+    public void AnyOf_WithAllOfWrappedPrimitiveAlias_RoundTrips()
+    {
+        const string schema = """
+            {"$defs":{
+              "Number":{"type":"integer"},
+              "Choice":{"anyOf":[{"allOf":[{"$ref":"#/$defs/Number"}]},{"type":"string"}]}
+            }}
+            """;
+        var assembly = Compile(schema);
+        Assert.Equal("42", Write(assembly, "Choice", Read(assembly, "Choice", "42")));
+    }
+
+    [Fact]
+    public void AnyOf_WithInlineAllOfObject_RoundTripsBaseAndOwnProperties()
+    {
+        const string schema = """
+            {"$defs":{
+              "Choice":{"anyOf":[
+                {"type":"object","properties":{"type":{"type":"string","const":"http"}},"required":["type"],"allOf":[{"$ref":"#/$defs/Http"}]},
+                {"type":"null"}
+              ]},
+              "Http":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}
+            }}
+            """;
+        var assembly = Compile(schema, new GenerationOptions
+        {
+            Namespace = "AnyOf", UseUnion = false, IncludedTypes = ["Choice"],
+        });
+        const string json = "{\"name\":\"agent\",\"type\":\"http\"}";
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
+    }
+
+    [Fact]
+    public void IncompatibleIntersection_SkipsOnlyThatAlternative()
+    {
+        const string schema = """
+            {"$defs":{
+              "Number":{"type":"integer"},
+              "Choice":{"anyOf":[{"allOf":[{"$ref":"#/$defs/Number"}],"type":"string"},{"type":"boolean"}]}
+            }}
+            """;
+        var assembly = Compile(schema);
+        Assert.Equal("true", Write(assembly, "Choice", Read(assembly, "Choice", "true")));
+        Assert.Throws<TargetInvocationException>(() => Read(assembly, "Choice", "42"));
+    }
+
+    [Fact]
+    public void AllOfReferenceWrapper_WithUnknownSchemaConstraints_RemainsUnsupported()
+    {
+        const string schema = """
+            {"$defs":{
+              "Number":{"type":"integer"},
+              "Choice":{"anyOf":[{"allOf":[{"$ref":"#/$defs/Number"}],"if":{"type":"string"}},{"type":"boolean"}]}
+            }}
+            """;
+        Assert.Throws<SchemaLoadException>(() => new GeneratorPipeline().Generate(schema, new GenerationOptions()));
+    }
+
+    [Theory]
+    [InlineData("type", "type", """{"type":"a"}""")]
+    [InlineData("foo-bar", "foo_bar", """{"foo-bar":"a","foo_bar":"b"}""")]
+    [InlineData("base", "baseValue", """{"base":"a","baseValue":"b"}""")]
+    public void OverlappingProperties_RoundTrip(string parent, string child, string json)
+    {
+        var schema = """{"$defs":{"Choice":{"anyOf":[{"properties":{"CHILD":{"type":"string"}},"allOf":[{"$ref":"#/$defs/Base"}]},{"type":"null"}]},"Base":{"type":"object","properties":{"PARENT":{"type":"string"}}}}}"""
+            .Replace("PARENT", parent).Replace("CHILD", child);
+        var assembly = Compile(schema);
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
+    }
+
+    [Fact]
     public void IncludeFilter_KeepsBranchDependencies()
     {
         var result = new GeneratorPipeline().Generate(
@@ -426,13 +516,89 @@ public class AnyOfTests
     }
 
     [Fact]
-    public void SiblingConstraints_AreRejectedInsteadOfIgnored()
+    public void SiblingConstraints_FilterAlternatives()
     {
-        Assert.Throws<SchemaLoadException>(() =>
-            new GeneratorPipeline().Generate(
-                """{"type":"string","anyOf":[{"type":"string"}]}""",
-                new GenerationOptions()
-            )
-        );
+        var assembly = Compile("""{"type":"string","anyOf":[{"type":"string"},{"type":"integer"}]}""");
+        Assert.Equal("\"text\"", Write(assembly, "Root", Read(assembly, "Root", "\"text\"")));
+        Assert.Throws<TargetInvocationException>(() => Read(assembly, "Root", "1"));
+    }
+
+    [Fact]
+    public void IntersectionOfUnions_KeepsOnlyCommonTypes()
+    {
+        var assembly = Compile("""
+            {"$defs":{"Choice":{"allOf":[
+              {"anyOf":[{"type":"number"},{"type":"string"}]},
+              {"anyOf":[{"type":"integer"},{"type":"boolean"}]}
+            ]}}}
+            """);
+        Assert.Equal("42", Write(assembly, "Choice", Read(assembly, "Choice", "42")));
+        Assert.Throws<TargetInvocationException>(() => Read(assembly, "Choice", "1.5"));
+    }
+
+    [Theory]
+    [InlineData("""{"$defs":{"Choice":{"allOf":[{"$ref":"#/$defs/Choice"}]}}}""")]
+    [InlineData("""{"$defs":{"Choice":{"allOf":[{"type":"integer"},{"type":"boolean"}]}}}""")]
+    [InlineData("""{"$defs":{"Choice":{"anyOf":[false,false]}}}""")]
+    public void ImpossibleOrCyclicComposition_FailsGeneration(string schema)
+    {
+        Assert.Throws<SchemaLoadException>(() => Compile(schema));
+    }
+
+    [Fact]
+    public void FlattenStrategy_MergesParentDeclaredLater()
+    {
+        var assembly = Compile("""
+            {"$defs":{
+              "Choice":{"allOf":[{"$ref":"#/$defs/Base"},{"properties":{"y":{"type":"string"}}}]},
+              "Base":{"type":"object","properties":{"x":{"type":"integer"}}}
+            }}
+            """, new GenerationOptions { Namespace = "AnyOf", AllOfStrategy = AllOfStrategy.Flatten });
+        Assert.Equal(typeof(object), assembly.GetType("AnyOf.Choice")!.BaseType);
+        const string json = """{"x":1,"y":"two"}""";
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("true")]
+    [InlineData("[1,null]")]
+    public void NamedAliasesAndBooleanSchemas_RoundTrip(string json)
+    {
+        var assembly = Compile("""
+            {"$defs":{
+              "Choice":{"anyOf":[{"$ref":"#/$defs/Never"},{"const":null},{"$ref":"#/$defs/Alias"},{"enum":[true,false]}]},
+              "Never":false,"Alias":{"$ref":"#/$defs/Numbers"},
+              "Numbers":{"allOf":[{"type":"array"},{"items":{"type":["integer","null"]}}]}
+            }}
+            """);
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
+    }
+
+    [Fact]
+    public void IntersectionOfRecursiveObjects_ReusesTheMergedChildType()
+    {
+        var assembly = Compile("""
+            {"$defs":{
+              "Choice":{"allOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]},
+              "A":{"properties":{"a":{"type":"string"},"child":{"$ref":"#/$defs/A"}}},
+              "B":{"properties":{"b":{"type":"integer"},"child":{"$ref":"#/$defs/B"}}}
+            }}
+            """);
+        const string json = """{"child":{"child":{"a":"ok","b":2}}}""";
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
+    }
+
+    [Fact]
+    public void NamedDictionaryInsideAllOf_PreservesEntries()
+    {
+        var assembly = Compile("""
+            {"$defs":{
+              "Choice":{"anyOf":[{"allOf":[{"$ref":"#/$defs/Bag"}]},{"type":"null"}]},
+              "Bag":{"type":"object","additionalProperties":{"anyOf":[{"type":"integer"},{"type":"boolean"}]}}
+            }}
+            """);
+        const string json = """{"x":1,"y":false}""";
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
     }
 }
