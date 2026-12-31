@@ -284,75 +284,55 @@ public static class FormatterEmitter
         }
     }
 
-    internal static void EmitReadValueInto(SourceWriter w, PropertyDescriptor p, EmitContext ctx)
-    {
-        if (p.IsNullable || !p.IsRequired)
-        {
-            using (w.Block("if (tokenizer.TryReadNull())"))
-            {
-                w.WriteLine($"value.{p.Name} = default;");
-            }
-            w.WriteLine("else");
-            using (w.BraceBlock())
-            {
-                EmitReadCoreInto(w, p, ctx);
-            }
-        }
-        else
-        {
-            EmitReadCoreInto(w, p, ctx);
-        }
-    }
+    internal static void EmitReadValueInto(SourceWriter w, PropertyDescriptor p, EmitContext ctx, string? target = null)
+        => EmitReadAssignment(w, p.Type, p.Name, target ?? $"value.{p.Name}", ctx, p.IsNullable || !p.IsRequired);
 
-    static void EmitReadCoreInto(SourceWriter w, PropertyDescriptor p, EmitContext ctx)
+    static void EmitReadCoreInto(SourceWriter w, TypeRef type, string suffix, string target, EmitContext ctx)
     {
-        var inner = Unwrap(p.Type);
+        var inner = Unwrap(type);
         switch (inner)
         {
             case TypeRef.Primitive prim:
-                w.WriteLine($"value.{p.Name} = {ReadPrimitiveExpr(prim)};");
+                w.WriteLine($"{target} = {ReadPrimitiveExpr(prim)};");
                 break;
 
             case TypeRef.Named named when ctx.IsUnion(named.Name):
-                w.WriteLine($"value.{p.Name} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
+                w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
                 break;
             case TypeRef.Named named when ctx.IsEnum(named.Name):
-                w.WriteLine($"value.{p.Name} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
+                w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
                 break;
 
             case TypeRef.Named named when ctx.IsStruct(named.Name):
                 w.WriteLine("tokenizer.ReadStartObject();");
-                w.WriteLine($"value.{p.Name} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
+                w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
                 break;
 
             case TypeRef.Named named:
                 w.WriteLine("tokenizer.ReadStartObject();");
-                w.WriteLine($"var sub_{p.Name} = new {named.Name}();");
-                w.WriteLine($"{ctx.FormatterName(named.Name)}.ReadInto(ref tokenizer, sub_{p.Name}, options);");
-                w.WriteLine($"value.{p.Name} = sub_{p.Name};");
+                w.WriteLine($"var sub_{suffix} = new {named.Name}();");
+                w.WriteLine($"{ctx.FormatterName(named.Name)}.ReadInto(ref tokenizer, sub_{suffix}, options);");
+                w.WriteLine($"{target} = sub_{suffix};");
                 break;
 
             case TypeRef.Array arr:
-                EmitReadArrayInto(w, p, arr, ctx);
+                EmitReadArrayBuffer(w, suffix, arr, target, ctx);
                 break;
 
             case TypeRef.Dictionary dict:
-                EmitReadDictionaryInto(w, p, dict, ctx);
+                EmitReadDictionaryInto(w, suffix, dict, ctx, target);
                 break;
 
             case TypeRef.Any:
                 w.WriteLine("tokenizer.SkipValue();");
-                w.WriteLine($"value.{p.Name} = null;");
+                w.WriteLine($"{target} = null;");
                 break;
 
             default:
-                w.WriteLine($"tokenizer.SkipValue(); // unsupported type for {p.Name}");
+                w.WriteLine($"tokenizer.SkipValue(); // unsupported type for {suffix}");
                 break;
         }
     }
-
-    static void EmitReadArrayInto(SourceWriter w, PropertyDescriptor p, TypeRef.Array arr, EmitContext ctx) =>
-        EmitReadArrayBuffer(w, p.Name, arr, $"value.{p.Name}", ctx);
 
     /// <summary>
     /// Read a JSON array into an exact-size <c>T[]</c> without the <c>List&lt;T&gt; + ToArray()</c>
@@ -370,76 +350,34 @@ public static class FormatterEmitter
         using (w.Block($"while (!tokenizer.TryReadEndArray())"))
         {
             w.WriteLine($"if ({cnt} == {buf}.Length) global::System.Array.Resize(ref {buf}, {buf}.Length == 0 ? 4 : {buf}.Length * 2);");
-            EmitReadElementAssign(w, arr.Element, buf, cnt, ctx);
+            EmitReadAssignment(w, arr.Element, suffix + "Item", $"{buf}[{cnt}++]", ctx);
         }
         w.WriteLine($"if ({cnt} != {buf}.Length) global::System.Array.Resize(ref {buf}, {cnt});");
         w.WriteLine($"{assignTarget} = {buf};");
     }
 
-    static void EmitReadElementAssign(SourceWriter w, TypeRef element, string buf, string cnt, EmitContext ctx)
+    static void EmitReadAssignment(SourceWriter w, TypeRef element, string suffix, string target, EmitContext ctx, bool optional = false)
     {
-        switch (Unwrap(element))
+        if (optional || element is TypeRef.Nullable)
         {
-            case TypeRef.Primitive prim:
-                w.WriteLine($"{buf}[{cnt}++] = {ReadPrimitiveExpr(prim)};");
-                break;
-            case TypeRef.Named named when ctx.IsUnion(named.Name):
-                w.WriteLine($"{buf}[{cnt}++] = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
-                break;
-            case TypeRef.Named named when ctx.IsEnum(named.Name):
-                w.WriteLine($"{buf}[{cnt}++] = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
-                break;
-            case TypeRef.Named named when ctx.IsStruct(named.Name):
-                w.WriteLine("tokenizer.ReadStartObject();");
-                w.WriteLine($"{buf}[{cnt}++] = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
-                break;
-            case TypeRef.Named named:
-                w.WriteLine("tokenizer.ReadStartObject();");
-                w.WriteLine($"var elem = new {named.Name}();");
-                w.WriteLine($"{ctx.FormatterName(named.Name)}.ReadInto(ref tokenizer, elem, options);");
-                w.WriteLine($"{buf}[{cnt}++] = elem;");
-                break;
-            default:
-                w.WriteLine("tokenizer.SkipValue(); // unsupported element");
-                break;
+            using (w.Block("if (tokenizer.TryReadNull())")) w.WriteLine($"{target} = default;");
+            w.WriteLine("else");
+            using (w.BraceBlock()) EmitReadCoreInto(w, element, suffix, target, ctx);
         }
+        else EmitReadCoreInto(w, element, suffix, target, ctx);
     }
 
-    static void EmitReadDictionaryInto(SourceWriter w, PropertyDescriptor p, TypeRef.Dictionary dict, EmitContext ctx, string? assignTarget = null)
+    static void EmitReadDictionaryInto(SourceWriter w, string suffix, TypeRef.Dictionary dict, EmitContext ctx, string target)
     {
         var valueType = TypeExpression.Render(dict.Value);
         w.WriteLine("tokenizer.ReadStartObject();");
-        w.WriteLine($"var dict_{p.Name} = new global::System.Collections.Generic.Dictionary<string, {valueType}>();");
-        using (w.Block($"while (tokenizer.TryReadPropertyName(out var __dictKey))"))
+        w.WriteLine($"var dict_{suffix} = new global::System.Collections.Generic.Dictionary<string, {valueType}>();");
+        using (w.Block("while (tokenizer.TryReadPropertyName(out _))"))
         {
-            w.WriteLine($"var key_{p.Name} = global::System.Text.Encoding.UTF8.GetString(__dictKey);");
-            switch (Unwrap(dict.Value))
-            {
-                case TypeRef.Primitive prim:
-                    w.WriteLine($"dict_{p.Name}[key_{p.Name}] = {ReadPrimitiveExpr(prim)};");
-                    break;
-                case TypeRef.Named named when ctx.IsUnion(named.Name):
-                    w.WriteLine($"dict_{p.Name}[key_{p.Name}] = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
-                    break;
-                case TypeRef.Named named when ctx.IsEnum(named.Name):
-                    w.WriteLine($"dict_{p.Name}[key_{p.Name}] = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
-                    break;
-                case TypeRef.Named named when ctx.IsStruct(named.Name):
-                    w.WriteLine("tokenizer.ReadStartObject();");
-                    w.WriteLine($"dict_{p.Name}[key_{p.Name}] = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
-                    break;
-                case TypeRef.Named named:
-                    w.WriteLine("tokenizer.ReadStartObject();");
-                    w.WriteLine($"var dv = new {named.Name}();");
-                    w.WriteLine($"{ctx.FormatterName(named.Name)}.ReadInto(ref tokenizer, dv, options);");
-                    w.WriteLine($"dict_{p.Name}[key_{p.Name}] = dv;");
-                    break;
-                default:
-                    w.WriteLine($"tokenizer.SkipValue(); dict_{p.Name}[key_{p.Name}] = default!;");
-                    break;
-            }
+            w.WriteLine($"var key_{suffix} = tokenizer.CurrentString();");
+            EmitReadAssignment(w, dict.Value, suffix + "Value", $"dict_{suffix}[key_{suffix}]", ctx);
         }
-        w.WriteLine($"{assignTarget ?? $"value.{p.Name}"} = dict_{p.Name};");
+        w.WriteLine($"{target} = dict_{suffix};");
     }
 
     static string ReadPrimitiveExpr(TypeRef.Primitive prim) => prim.Kind switch
@@ -530,7 +468,7 @@ public static class FormatterEmitter
         }
     }
 
-    internal static void EmitWriteCoreValue(SourceWriter w, PropertyDescriptor p, TypeRef inner, string accessor, bool forceUnwrap, EmitContext ctx)
+    internal static void EmitWriteCoreValue(SourceWriter w, PropertyDescriptor p, TypeRef inner, string accessor, bool forceUnwrap, EmitContext ctx, int depth = 0)
     {
         var read = forceUnwrap ? accessor + ".Value" : accessor;
         switch (inner)
@@ -554,19 +492,18 @@ public static class FormatterEmitter
                 break;
             case TypeRef.Array arr:
                 w.WriteLine("w.WriteStartArray();");
-                using (w.Block($"foreach (var item in {read}!)"))
+                using (w.Block($"foreach (var item{depth} in {read}!)"))
                 {
-                    EmitWriteElement(w, arr.Element, ctx);
+                    EmitWriteElement(w, p, arr.Element, ctx, $"item{depth}", depth + 1);
                 }
                 w.WriteLine("w.WriteEndArray();");
                 break;
             case TypeRef.Dictionary dict:
                 w.WriteLine("w.WriteStartObject();");
-                using (w.Block($"foreach (var kv in {read}!)"))
+                using (w.Block($"foreach (var kv{depth} in {read}!)"))
                 {
-                    w.WriteLine("var keyBytes = global::System.Text.Encoding.UTF8.GetBytes(\"\\\"\" + kv.Key.Replace(\"\\\"\", \"\\\\\\\"\") + \"\\\":\");");
-                    w.WriteLine("w.WritePropertyNameRaw(keyBytes);");
-                    EmitWriteElement(w, dict.Value, ctx, accessor: "kv.Value");
+                    w.WriteLine($"w.WritePropertyName(kv{depth}.Key);");
+                    EmitWriteElement(w, p, dict.Value, ctx, $"kv{depth}.Value", depth + 1);
                 }
                 w.WriteLine("w.WriteEndObject();");
                 break;
@@ -577,63 +514,18 @@ public static class FormatterEmitter
                 w.WriteLine("w.WriteNull(); // unsupported type");
                 break;
         }
-        _ = p;
     }
 
-    static void EmitWriteElement(SourceWriter w, TypeRef element, EmitContext ctx, string accessor = "item")
+    static void EmitWriteElement(SourceWriter w, PropertyDescriptor p, TypeRef element, EmitContext ctx, string accessor, int depth)
     {
-        // For nullable elements (e.g. array of string? / dictionary<string, string?>) emit a null
-        // branch so we don't pass a null straight to WriteString/WriteInt32 etc.
-        if (element is TypeRef.Nullable)
+        if (element is TypeRef.Nullable nullable)
         {
-            using (w.Block($"if ({accessor} is null)"))
-            {
-                w.WriteLine("w.WriteNull();");
-            }
+            using (w.Block($"if ({accessor} is null)")) w.WriteLine("w.WriteNull();");
             w.WriteLine("else");
             using (w.BraceBlock())
-            {
-                EmitWriteElementCore(w, Unwrap(element), ctx, accessor, unwrapValue: true);
-            }
-            return;
+                EmitWriteCoreValue(w, p, nullable.Inner, accessor, ctx.IsValueTypeReference(element), ctx, depth);
         }
-
-        EmitWriteElementCore(w, Unwrap(element), ctx, accessor, unwrapValue: false);
-    }
-
-    static void EmitWriteElementCore(SourceWriter w, TypeRef inner, EmitContext ctx, string accessor, bool unwrapValue)
-    {
-        // When the original element was Nullable<T> for a value type (primitive, enum, or value-
-        // object struct), callers need `.Value` to unwrap; for reference types we use the non-null
-        // assertion since the null branch already returned.
-        string read;
-        if (unwrapValue)
-        {
-            read = ctx.IsValueTypeReference(inner) ? accessor + ".Value" : accessor + "!";
-        }
-        else
-        {
-            read = accessor;
-        }
-
-        switch (inner)
-        {
-            case TypeRef.Primitive prim:
-                w.WriteLine(WritePrimitiveExpr(prim, read) + ";");
-                break;
-            case TypeRef.Named named when ctx.IsEnum(named.Name):
-                w.WriteLine($"{ctx.FormatterName(named.Name)}.WriteValue(ref w, {read});");
-                break;
-            case TypeRef.Named named when ctx.IsStruct(named.Name):
-                w.WriteLine($"{ctx.FormatterName(named.Name)}.WriteValue(ref w, in {read}, options);");
-                break;
-            case TypeRef.Named named:
-                w.WriteLine($"{ctx.FormatterName(named.Name)}.WriteValue(ref w, {read}, options);");
-                break;
-            default:
-                w.WriteLine("w.WriteNull();");
-                break;
-        }
+        else EmitWriteCoreValue(w, p, element, accessor, false, ctx, depth);
     }
 
     static string WritePrimitiveExpr(TypeRef.Primitive prim, string accessor) => prim.Kind switch
@@ -746,7 +638,7 @@ public static class FormatterEmitter
             w.WriteLine($"{(first ? "if" : "else if")} (__name.SequenceEqual({literal}))");
             using (w.BraceBlock())
             {
-                EmitStructReadInto(w, p, ctx);
+                EmitReadValueInto(w, p, ctx, $"__v_{p.Name}");
             }
             first = false;
         }
@@ -754,66 +646,6 @@ public static class FormatterEmitter
         using (w.BraceBlock())
         {
             EmitUnknownPropertyBranch(w, type);
-        }
-    }
-
-    static void EmitStructReadInto(SourceWriter w, PropertyDescriptor p, EmitContext ctx)
-    {
-        if (p.IsNullable || !p.IsRequired)
-        {
-            using (w.Block("if (tokenizer.TryReadNull())"))
-            {
-                w.WriteLine($"__v_{p.Name} = default;");
-            }
-            w.WriteLine("else");
-            using (w.BraceBlock())
-            {
-                EmitStructReadCore(w, p, ctx);
-            }
-        }
-        else
-        {
-            EmitStructReadCore(w, p, ctx);
-        }
-    }
-
-    static void EmitStructReadCore(SourceWriter w, PropertyDescriptor p, EmitContext ctx)
-    {
-        var inner = Unwrap(p.Type);
-        switch (inner)
-        {
-            case TypeRef.Primitive prim:
-                w.WriteLine($"__v_{p.Name} = {ReadPrimitiveExpr(prim)};");
-                break;
-            case TypeRef.Named named when ctx.IsUnion(named.Name):
-                w.WriteLine($"__v_{p.Name} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
-                break;
-            case TypeRef.Named named when ctx.IsEnum(named.Name):
-                w.WriteLine($"__v_{p.Name} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
-                break;
-            case TypeRef.Named named when ctx.IsStruct(named.Name):
-                w.WriteLine("tokenizer.ReadStartObject();");
-                w.WriteLine($"__v_{p.Name} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
-                break;
-            case TypeRef.Named named:
-                w.WriteLine("tokenizer.ReadStartObject();");
-                w.WriteLine($"var sub_{p.Name} = new {named.Name}();");
-                w.WriteLine($"{ctx.FormatterName(named.Name)}.ReadInto(ref tokenizer, sub_{p.Name}, options);");
-                w.WriteLine($"__v_{p.Name} = sub_{p.Name};");
-                break;
-            case TypeRef.Array arr:
-                EmitReadArrayBuffer(w, p.Name, arr, $"__v_{p.Name}", ctx);
-                break;
-            case TypeRef.Dictionary dict:
-                EmitReadDictionaryInto(w, p, dict, ctx, $"__v_{p.Name}");
-                break;
-            case TypeRef.Any:
-                w.WriteLine("tokenizer.SkipValue();");
-                w.WriteLine($"__v_{p.Name} = null;");
-                break;
-            default:
-                w.WriteLine($"tokenizer.SkipValue(); // unsupported type for {p.Name}");
-                break;
         }
     }
 

@@ -14,6 +14,7 @@ namespace NoJsonSchema.Core.Resolver;
 /// </remarks>
 public sealed class TypeGraphBuilder
 {
+    TypeRef.Named? arbitraryJson;
     readonly NameFactory names = new();
     readonly RefResolver refs = new();
     readonly Dictionary<string, string> definitionTypeNames = new(StringComparer.Ordinal);
@@ -236,21 +237,13 @@ public sealed class TypeGraphBuilder
                 case null:
                 case TypeRef.Primitive: return;
                 case TypeRef.Nullable nullable: CheckPayload(nullable.Inner, pointer); return;
-                case TypeRef.Array array: CheckElement(array.Element, pointer); return;
-                case TypeRef.Dictionary dictionary: CheckElement(dictionary.Value, pointer); return;
+                case TypeRef.Array array: CheckPayload(array.Element, pointer); return;
+                case TypeRef.Dictionary dictionary: CheckPayload(dictionary.Value, pointer); return;
                 case TypeRef.Named named when descriptors.TryGetValue(named.Name, out var descriptor)
                     && descriptor is not OpaqueTypeDescriptor
                     && descriptor is not ObjectTypeDescriptor { Polymorphic: not null }: return;
                 default: throw new SchemaLoadException("Unsupported anyOf payload type.", pointer);
             }
-        }
-
-        void CheckElement(TypeRef element, string pointer)
-        {
-            // shortcut: shared collection readers handle scalar/named elements only, extend them before admitting nested collections.
-            if (element is TypeRef.Nullable or TypeRef.Array or TypeRef.Dictionary)
-                throw new SchemaLoadException("Nested collections and nullable collection elements in anyOf payloads are not supported.", pointer);
-            CheckPayload(element, pointer);
         }
 
         void Visit(UnionTypeDescriptor union, HashSet<string> path)
@@ -364,7 +357,10 @@ public sealed class TypeGraphBuilder
                 && branch.AnyOf.Count == 0 && branch.Not is null
                 && branch.Types.Count == 1 && branch.Types[0] == JsonSchemaType.Null;
             var type = isNull ? null : BuildTypeRef(branch, caseName + "Value");
-            if (type is TypeRef.Any or TypeRef.Unsupported)
+            if (type is TypeRef.Any && branch.Types.Contains(JsonSchemaType.Object))
+                type = new TypeRef.Dictionary(TypeRef.Any.Instance);
+            if (type != null) type = MaterializeAny(type);
+            if (type is TypeRef.Unsupported)
                 throw new SchemaLoadException("anyOf requires typed branches supported by the generator.", branch.Pointer);
             cases.Add(new UnionCase(caseName, type));
         }
@@ -373,6 +369,31 @@ public sealed class TypeGraphBuilder
             Name = name, SourcePointer = schema.Pointer,
             Description = schema.Description, Deprecated = schema.Deprecated, Cases = cases,
         };
+    }
+
+    // An unconstrained case can contain a whole JSON tree. Reuse the typed readers
+    // recursively instead of emitting the ordinary object? placeholder that skips input.
+    TypeRef MaterializeAny(TypeRef type)
+    {
+        switch (type)
+        {
+            case TypeRef.Array array: return new TypeRef.Array(MaterializeAny(array.Element));
+            case TypeRef.Dictionary map: return new TypeRef.Dictionary(MaterializeAny(map.Value));
+            case TypeRef.Nullable nullable: return TypeRef.MakeNullable(MaterializeAny(nullable.Inner));
+            case TypeRef.Any:
+                if (arbitraryJson != null) return arbitraryJson;
+                var name = names.MakeUniqueTypeName("JsonValue");
+                arbitraryJson = new TypeRef.Named(name);
+                TypeRef?[] types = [TypeRef.PrimitiveString, TypeRef.PrimitiveBoolean, TypeRef.PrimitiveInt64,
+                    TypeRef.PrimitiveDouble, new TypeRef.Array(arbitraryJson), new TypeRef.Dictionary(arbitraryJson), null];
+                descriptors[name] = new UnionTypeDescriptor
+                {
+                    Name = name, SourcePointer = "#",
+                    Cases = [.. types.Select((t, i) => new UnionCase(name + "Case" + (i + 1), t))],
+                };
+                return arbitraryJson;
+            default: return type;
+        }
     }
 
     ObjectTypeDescriptor BuildObjectDescriptor(string name, SchemaNode schema)
@@ -704,7 +725,7 @@ public sealed class TypeGraphBuilder
     {
         var contextHint = parentName + NameFactory.ToTypeIdentifier(jsonName);
         var typeRef = BuildTypeRef(schema, contextHint, out var hasNull);
-        return (typeRef, hasNull);
+        return (MaterializeAny(typeRef), hasNull);
     }
 
     // ---------------------------------------------------------------------------------------------

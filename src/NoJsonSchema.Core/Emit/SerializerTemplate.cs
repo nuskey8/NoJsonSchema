@@ -164,6 +164,10 @@ ref struct Utf8JsonTokenizer
         return true;
     }
 
+    public string CurrentString() => valueHasEscape
+        ? DecodeString(SliceFrom(valueStart, valueEnd - valueStart))
+        : global::System.Text.Encoding.UTF8.GetString(SliceFrom(valueStart, valueEnd - valueStart));
+
     public bool TryReadEndArray()
     {
         SkipWhitespace();
@@ -200,8 +204,7 @@ ref struct Utf8JsonTokenizer
         if (pos >= length || ByteAt(pos) != (byte)'"')
             ThrowFormatException("Expected string");
         ReadStringValue();
-        var span = SliceFrom(valueStart, valueEnd - valueStart);
-        return valueHasEscape ? DecodeString(span) : global::System.Text.Encoding.UTF8.GetString(span);
+        return CurrentString();
     }
 
     /// <summary>Raw UTF-8 slice with no <c>string</c> allocation; returns false on escapes (caller falls back to <see cref="ReadString"/>).</summary>
@@ -638,7 +641,13 @@ ref struct Utf8JsonTokenizer
         while (i < bytes.Length)
         {
             byte b = bytes[i];
-            if (b != (byte)'\\') { sb.Append((char)b); i++; continue; }
+            if (b != (byte)'\\')
+            {
+                int start = i++;
+                while (i < bytes.Length && bytes[i] != (byte)'\\') i++;
+                sb.Append(global::System.Text.Encoding.UTF8.GetString(bytes.Slice(start, i - start)));
+                continue;
+            }
 
             if (i + 1 >= bytes.Length) throw new NoJsonFormatException("Truncated escape", i);
             byte e = bytes[i + 1];
@@ -733,6 +742,13 @@ ref struct Utf8JsonBufferWriter
     public void WriteEndObject()   { needsSeparator = false; AppendByte((byte)'}'); needsSeparator = true; }
     public void WriteStartArray()  { MaybeSeparator(); AppendByte((byte)'['); needsSeparator = false; }
     public void WriteEndArray()    { needsSeparator = false; AppendByte((byte)']'); needsSeparator = true; }
+
+    public void WritePropertyName(string key)
+    {
+        WriteString(key);
+        AppendByte((byte)':');
+        needsSeparator = false;
+    }
 
     [global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public void WritePropertyNameRaw(global::System.ReadOnlySpan<byte> nameWithQuotesAndColon)
