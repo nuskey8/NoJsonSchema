@@ -266,8 +266,7 @@ public sealed class TypeGraphBuilder
                 case TypeRef.Array array: CheckPayload(array.Element, pointer); return;
                 case TypeRef.Dictionary dictionary: CheckPayload(dictionary.Value, pointer); return;
                 case TypeRef.Named named when descriptors.TryGetValue(named.Name, out var descriptor)
-                    && descriptor is not OpaqueTypeDescriptor
-                    && descriptor is not ObjectTypeDescriptor { Polymorphic: not null }: return;
+                    && descriptor is not OpaqueTypeDescriptor: return;
                 default: throw new SchemaLoadException("Unsupported anyOf payload type.", pointer);
             }
         }
@@ -386,7 +385,13 @@ public sealed class TypeGraphBuilder
             if (type != null) type = MaterializeAny(type);
             if (type is TypeRef.Unsupported)
                 throw new SchemaLoadException("anyOf requires typed branches supported by the generator.", branch.Pointer);
-            cases.Add(new UnionCase(caseName, type));
+            var tag = branch.Properties.FirstOrDefault(p => p.Value.Const is JsonValue.String && branch.Required.Contains(p.Key));
+            cases.Add(new UnionCase(caseName, type)
+            {
+                Tag = tag.Value?.Const is JsonValue.String literal ? (tag.Key, literal.Value) : null,
+                ExcludedTags = SchemaComposition.ExcludedTags(alternative),
+                IsFallback = type == arbitraryJson && type != null,
+            });
         }
         if (cases.Count == 0) throw new SchemaLoadException("No viable anyOf branch.", schema.Pointer);
         return new UnionTypeDescriptor
@@ -797,6 +802,16 @@ public sealed class TypeGraphBuilder
             if (original.AllOf.Count != 0) activeCompositions[original] = new TypeRef.Named(unionName);
             descriptors[unionName] = BuildUnionDescriptor(unionName, schema);
             return new TypeRef.Named(unionName);
+        }
+
+        if (schema.OneOf.Count != 0 && schema.Discriminator != null)
+        {
+            var name = names.MakeUniqueTypeName(contextHint);
+            if (TryBuildPolymorphicDescriptor(name, schema, out var descriptor))
+            {
+                descriptors[name] = descriptor;
+                return new TypeRef.Named(name);
+            }
         }
 
         if (IsStringEnum(schema, out var enumValues))

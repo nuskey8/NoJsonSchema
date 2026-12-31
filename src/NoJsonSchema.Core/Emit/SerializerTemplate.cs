@@ -76,6 +76,7 @@ ref struct Utf8JsonTokenizer
 #endif
     readonly int length;
     int pos;
+    public int MatchPenalty;
     int valueStart;
     int valueEnd;
     bool valueHasEscape;
@@ -89,6 +90,7 @@ ref struct Utf8JsonTokenizer
 #endif
         length = input.Length;
         pos = 0;
+        MatchPenalty = 0;
         valueStart = 0;
         valueEnd = 0;
         valueHasEscape = false;
@@ -388,6 +390,18 @@ ref struct Utf8JsonTokenizer
         catch (global::System.FormatException) { ThrowFormatException("Invalid base64"); return []; }
     }
 
+    public bool HasProperty(global::System.ReadOnlySpan<byte> key)
+    {
+        var copy = this;
+        copy.ReadStartObject();
+        while (copy.TryReadPropertyName(out var name))
+        {
+            if (name.SequenceEqual(key)) return true;
+            copy.SkipValue();
+        }
+        return false;
+    }
+
     public bool TryPeekDiscriminator(
         global::System.ReadOnlySpan<byte> discriminatorName,
         out global::System.ReadOnlySpan<byte> rawValue)
@@ -399,70 +413,18 @@ ref struct Utf8JsonTokenizer
         var savedValueHasEscape = valueHasEscape;
         try
         {
-            int depth = 0;
-            while (pos < length)
+            while (TryReadPropertyName(out var name))
             {
-                SkipWhitespace();
-                if (pos >= length) return false;
-                byte b = ByteAt(pos);
-
-                if (b == (byte)'{') { depth++; pos++; continue; }
-                if (b == (byte)'}')
+                if (name.SequenceEqual(discriminatorName))
                 {
-                    if (depth == 0) return false;
-                    depth--; pos++; continue;
-                }
-                if (b == (byte)'[') { SkipObjectOrArray((byte)'[', (byte)']'); continue; }
-                if (b == (byte)',' || b == (byte)':') { pos++; continue; }
-
-                if (b != (byte)'"')
-                {
-                    while (pos < length)
-                    {
-                        var bb = ByteAt(pos);
-                        if (bb == (byte)',' || bb == (byte)'}' || bb == (byte)']' || bb == (byte)' '
-                            || bb == (byte)'\n' || bb == (byte)'\t' || bb == (byte)'\r') break;
-                        pos++;
-                    }
-                    continue;
-                }
-
-                // depth == 0: property name; deeper: a string value to skip past.
-                ReadStringValue();
-                if (depth != 0) continue;
-
-                var nameSpan = SliceFrom(valueStart, valueEnd - valueStart);
-
-                SkipWhitespace();
-                if (pos >= length || ByteAt(pos) != (byte)':') return false;
-                pos++;
-
-                if (nameSpan.SequenceEqual(discriminatorName) && !valueHasEscape)
-                {
-                    SkipWhitespace();
-                    if (pos >= length || ByteAt(pos) != (byte)'"') return false;
+                    if (PeekToken() != (byte)'"') return false;
                     ReadStringValue();
-                    if (valueHasEscape) return false; // peek does not unescape
-                    rawValue = SliceFrom(valueStart, valueEnd - valueStart);
+                    rawValue = valueHasEscape
+                        ? global::System.Text.Encoding.UTF8.GetBytes(CurrentString())
+                        : SliceFrom(valueStart, valueEnd - valueStart);
                     return true;
                 }
-
-                SkipWhitespace();
-                if (pos >= length) return false;
-                byte valStart = ByteAt(pos);
-                if (valStart == (byte)'{') SkipObjectOrArray((byte)'{', (byte)'}');
-                else if (valStart == (byte)'[') SkipObjectOrArray((byte)'[', (byte)']');
-                else if (valStart == (byte)'"') ReadStringValue();
-                else
-                {
-                    while (pos < length)
-                    {
-                        var bb = ByteAt(pos);
-                        if (bb == (byte)',' || bb == (byte)'}' || bb == (byte)' '
-                            || bb == (byte)'\n' || bb == (byte)'\t' || bb == (byte)'\r') break;
-                        pos++;
-                    }
-                }
+                SkipValue();
             }
             return false;
         }

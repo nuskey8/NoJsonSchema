@@ -293,16 +293,43 @@ NoJsonSchema intentionally supports the schema features most common in SDK-style
 | `enum` (string), `const` | ✅ |
 | `$ref` (local) | ✅ |
 | `$defs` / `definitions` / OpenAPI `components.schemas` | ✅ |
-| `allOf` (inheritance pattern: `$ref` base + inline derived) | ✅ |
+| `allOf` with local references, inline schemas and nested choices | ✅ |
 | `oneOf` + `discriminator` (OpenAPI / Swagger polymorphism) | ✅ |
 | `format`: `date-time` / `date` / `time` / `duration` / `uuid` / `uri` / `uri-reference` / `byte` / `binary` | ✅ |
 | Integer subtypes: `int8` / `uint8` / `byte` / `int16` / `uint16` / `int32` / `uint32` / `int64` / `uint64` | ✅ |
 | `pattern`, `minLength` / `maxLength`, numeric ranges | ⏳ runtime validation TBD |
-| `anyOf` | ✅ |
-| `if` / `then` / `else`, `not` | ⏳ |
+| `anyOf` with sibling constraints, nested collections and local references | ✅ |
+| `not` | Null exclusion and tagged object fallbacks |
+| `if` / `then` / `else` | ⏳ |
 | External `$ref` (cross-document) | ⏳ |
 
 `format` strings the IR doesn't recognise fall back to the base type (e.g. unknown `string` format → `string`).
+
+### Combining schemas
+
+The generator applies sibling type and property declarations to each `anyOf` alternative.
+For `allOf`, it merges object properties and required names, intersects primitive types
+(`number` with `integer` gives `integer`), and combines alternatives in declaration order.
+A single named object base can use inheritance. Multiple bases are flattened.
+Use `--allof-strategy Flatten` to flatten single bases too.
+
+An `anyOf` alternative can use a named or inline `oneOf` with an OpenAPI
+`discriminator` and local `$ref` branches. The discriminator can occur anywhere
+in the object. A missing or unknown discriminator lets the reader try the next
+alternative. To remove `null` from a nullable type, combine its reference with
+`{"not":{"type":"null"}}` in an `allOf`.
+
+For object choices, a required string `const` can select a branch, including inline
+`oneOf` branches that extend a local reference through `allOf`. Readers rank ambiguous
+matches by counting unknown properties, missing required properties on the candidate
+and uses of an unconstrained fallback. Ties use schema order. An unconstrained alternative such as `true` or `{}`
+can hold nested JSON through a generated recursive union.
+
+These rules describe type generation. Readers retain the usual permissive handling
+of missing required properties and do not enforce every JSON Schema constraint,
+including general `const` checks, patterns and numeric bounds. Compositions involving unsupported
+keywords such as other forms of `not` or conditional schemas can fail generation. The generator
+rejects non-consuming cycles and limits intersection expansion to 4,096 alternatives.
 
 ## Generated output
 
