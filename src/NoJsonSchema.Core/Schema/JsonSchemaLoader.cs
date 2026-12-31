@@ -90,7 +90,7 @@ public static class JsonSchemaLoader
                 // Keep the original OpenAPI pointer ("#/components/schemas/Foo") so any internal
                 // $ref resolves naturally — the RefResolver is pointer-keyed, not name-keyed.
                 var ptr = "#/components/schemas/" + p.Name;
-                defs[p.Name] = LoadNode(p.Value, ptr);
+                defs[p.Name] = LoadDefinition(p.Value, ptr);
             }
         }
 
@@ -110,6 +110,12 @@ public static class JsonSchemaLoader
             Dialect = dialect,
             SourcePath = sourcePath,
         };
+    }
+
+    static SchemaNode LoadDefinition(JsonElement element, string pointer)
+    {
+        var node = LoadNode(element, pointer);
+        return node.Kind == SchemaNodeKind.Object ? node : new SchemaNode { Kind = node.Kind, Pointer = pointer };
     }
 
     static SchemaNode LoadNode(JsonElement element, string pointer)
@@ -267,7 +273,7 @@ public static class JsonSchemaLoader
                     var defsPtr = JsonPointer.Append(pointer, p.Name);
                     foreach (var def in p.Value.EnumerateObject())
                     {
-                        defs[def.Name] = LoadNode(def.Value, JsonPointer.Append(defsPtr, def.Name));
+                        defs[def.Name] = LoadDefinition(def.Value, JsonPointer.Append(defsPtr, def.Name));
                     }
                     break;
 

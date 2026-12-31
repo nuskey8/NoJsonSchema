@@ -22,7 +22,8 @@ public sealed class GeneratorPipeline
             doc,
             reservedNames: [serializerName],
             valueObjectTypeNames: options.ValueObjectTypes,
-            includedTypeNames: options.IncludedTypes);
+            includedTypeNames: options.IncludedTypes,
+            allOfStrategy: options.AllOfStrategy);
 
         var files = new List<GeneratedFile>(graph.Types.Count * 2 + 3)
         {

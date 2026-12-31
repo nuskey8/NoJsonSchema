@@ -9,14 +9,16 @@ namespace NoJsonSchema.Core.Resolver;
 /// </summary>
 /// <remarks>
 /// Currently supports: object / array / primitive / $ref / nullable (via <c>type: [..., "null"]</c>),
-/// string enum, allOf inheritance (single $ref base + inline branches) and const properties (value not validated).
-/// Pure oneOf, non-string enum, and standalone const still produce <see cref="OpaqueTypeDescriptor"/> placeholders.
+/// string enums, anyOf unions and allOf intersections. Value constraints such as const are
+/// used for type inference but are not validated by generated readers.
 /// </remarks>
 public sealed class TypeGraphBuilder
 {
-    TypeRef.Named? arbitraryJson;
     readonly NameFactory names = new();
     readonly RefResolver refs = new();
+    readonly Dictionary<SchemaNode, TypeRef?> activeCompositions = [];
+    TypeRef.Named? arbitraryJson;
+    SchemaComposition composition = null!;
     readonly Dictionary<string, string> definitionTypeNames = new(StringComparer.Ordinal);
     readonly Dictionary<string, TypeDescriptor> descriptors = new(StringComparer.Ordinal);
     /// <summary>
@@ -41,6 +43,10 @@ public sealed class TypeGraphBuilder
         IEnumerable<string>? reservedNames = null,
         HashSet<string>? valueObjectTypeNames = null,
         HashSet<string>? includedTypeNames = null)
+        => Build(document, reservedNames, valueObjectTypeNames, includedTypeNames, AllOfStrategy.Inherit);
+
+    internal TypeGraph Build(JsonSchemaDocument document, IEnumerable<string>? reservedNames,
+        HashSet<string>? valueObjectTypeNames, HashSet<string>? includedTypeNames, AllOfStrategy allOfStrategy)
     {
         if (reservedNames is not null)
         {
@@ -55,8 +61,19 @@ public sealed class TypeGraphBuilder
         // DAP `_enum`-only entries) are recorded as primitive aliases and skip C# type generation.
         // Everything else gets a unique C# name and is registered with the ref resolver.
         var namedSchemas = new List<(string Name, SchemaNode Schema)>(document.Root.Defs.Count);
-        foreach (var (key, schema) in document.Root.Defs)
+        composition = new SchemaComposition(document.Root);
+        foreach (var (key, original) in document.Root.Defs)
         {
+            var schema = (original.Discriminator != null && original.OneOf.All(b => b.Ref != null)) || (allOfStrategy == AllOfStrategy.Inherit && composition.CanInherit(original))
+                ? original : composition.Normalize(original, named: true);
+            if (schema.Kind == SchemaNodeKind.AlwaysFalse && original.Kind != SchemaNodeKind.AlwaysFalse)
+                throw new SchemaLoadException("Composition has no matching type.", original.Pointer);
+            if (schema.AnyOf.Count == 0 && schema.AllOf.Count == 0 && schema.OneOf.Count == 0
+                && (schema.Items != null || schema.Types.Contains(JsonSchemaType.Array)
+                    || schema.Types.Contains(JsonSchemaType.Null)
+                    || ((original.AllOf.Count > 0 || original.Ref != null || schema.Kind == SchemaNodeKind.AlwaysTrue)
+                        && !IsObjectLike(schema) && !IsStringEnum(schema, out _))))
+                schema = new SchemaNode { Pointer = original.Pointer, Description = original.Description, AnyOf = [schema] };
             if (TryClassifyAsPrimitiveAlias(schema, out var aliasRef))
             {
                 primitiveAliases[schema.Pointer] = aliasRef;
@@ -77,7 +94,16 @@ public sealed class TypeGraphBuilder
         }
 
         // Resolve the root reference. If the root itself is an inline object, it produces a fresh type.
-        var rootRef = BuildTypeRef(document.Root, contextHint: "Root");
+        var root = document.Root;
+        if (root.AllOf.Count != 0 && root.AnyOf.Count == 0)
+        {
+            var resolved = composition.Normalize(root);
+            if (resolved.Kind == SchemaNodeKind.AlwaysFalse)
+                throw new SchemaLoadException("Composition has no matching type.", root.Pointer);
+            root = resolved.Ref != null || IsObjectLike(resolved) || resolved.AnyOf.Count > 0
+                ? resolved : new SchemaNode { Pointer = root.Pointer, AnyOf = [resolved] };
+        }
+        var rootRef = BuildTypeRef(root, contextHint: "Root");
 
         RetrofitPolymorphicBases();
         ValidateValueObjectConstraints();
@@ -342,16 +368,14 @@ public sealed class TypeGraphBuilder
 
     UnionTypeDescriptor BuildUnionDescriptor(string name, SchemaNode schema)
     {
-        // Sibling composition needs intersection semantics, not just a choice of types.
-        if (schema.AllOf.Count > 0 || schema.OneOf.Count > 0 || schema.Not is not null
-            || schema.Properties.Count > 0 || schema.Types.Count > 0 || schema.Required.Count > 0
-            || schema.AdditionalProperties is not null || schema.Items is not null
-            || schema.Enum is not null || schema.Const is not null)
-            throw new SchemaLoadException("anyOf with sibling type/composition constraints is not supported.", schema.Pointer);
+        if (schema.OneOf.Count > 0 || schema.Not != null)
+            throw new SchemaLoadException("Unsupported composition with anyOf.", schema.Pointer);
 
         var cases = new List<UnionCase>();
-        foreach (var branch in schema.AnyOf)
+        foreach (var alternative in schema.AnyOf)
         {
+            var branch = composition.ResolveUnionPayload(composition.Normalize(alternative));
+            if (branch.Kind == SchemaNodeKind.AlwaysFalse) continue;
             var caseName = names.MakeUniqueTypeName(name + "Case" + (cases.Count + 1));
             var isNull = branch.Ref is null && branch.AllOf.Count == 0 && branch.OneOf.Count == 0
                 && branch.AnyOf.Count == 0 && branch.Not is null
@@ -364,6 +388,7 @@ public sealed class TypeGraphBuilder
                 throw new SchemaLoadException("anyOf requires typed branches supported by the generator.", branch.Pointer);
             cases.Add(new UnionCase(caseName, type));
         }
+        if (cases.Count == 0) throw new SchemaLoadException("No viable anyOf branch.", schema.Pointer);
         return new UnionTypeDescriptor
         {
             Name = name, SourcePointer = schema.Pointer,
@@ -738,9 +763,24 @@ public sealed class TypeGraphBuilder
 
     TypeRef BuildTypeRef(SchemaNode schema, string contextHint, out bool hasNull)
     {
-        hasNull = false;
+        if (schema.AllOf.Count == 0) return ResolveTypeRef(schema, contextHint, out hasNull);
+        if (activeCompositions.TryGetValue(schema, out var existing))
+        {
+            hasNull = existing is TypeRef.Nullable;
+            return existing ?? throw new SchemaLoadException("Recursive composition needs a named type.", schema.Pointer);
+        }
+        activeCompositions.Add(schema, null);
+        var result = ResolveTypeRef(schema, contextHint, out hasNull);
+        activeCompositions.Remove(schema);
+        return result;
+    }
 
-        if (schema.Kind == SchemaNodeKind.AlwaysTrue)  return TypeRef.Any.Instance;
+    TypeRef ResolveTypeRef(SchemaNode original, string contextHint, out bool hasNull)
+    {
+        hasNull = false;
+        var schema = composition.Normalize(original);
+
+        if (schema.Kind == SchemaNodeKind.AlwaysTrue) return TypeRef.Any.Instance;
         if (schema.Kind == SchemaNodeKind.AlwaysFalse) return new TypeRef.Unsupported("schema=false");
 
         if (schema.Ref is not null)
@@ -753,7 +793,8 @@ public sealed class TypeGraphBuilder
         if (schema.AnyOf.Count > 0)
         {
             var unionName = MakeTypeName(contextHint, schema);
-            refs.Register(schema.Pointer, unionName);
+            if (!refs.TryResolve(schema.Pointer, out _)) refs.Register(schema.Pointer, unionName);
+            if (original.AllOf.Count != 0) activeCompositions[original] = new TypeRef.Named(unionName);
             descriptors[unionName] = BuildUnionDescriptor(unionName, schema);
             return new TypeRef.Named(unionName);
         }
@@ -761,7 +802,7 @@ public sealed class TypeGraphBuilder
         if (IsStringEnum(schema, out var enumValues))
         {
             var enumName = names.MakeUniqueTypeName(contextHint);
-            refs.Register(schema.Pointer, enumName);
+            if (!refs.TryResolve(schema.Pointer, out _)) refs.Register(schema.Pointer, enumName);
             descriptors[enumName] = BuildEnumDescriptor(enumName, schema, enumValues);
             return new TypeRef.Named(enumName);
         }
@@ -792,7 +833,7 @@ public sealed class TypeGraphBuilder
             JsonSchemaType.Number  => MapNumberPrimitive(schema),
             JsonSchemaType.Boolean => TypeRef.PrimitiveBoolean,
             JsonSchemaType.Array   => BuildArrayRef(schema, contextHint),
-            JsonSchemaType.Object  => BuildObjectRef(schema, contextHint),
+            JsonSchemaType.Object  => BuildObjectRef(schema, contextHint, original, hasNull),
             _ => TypeRef.Any.Instance,
         };
 
@@ -808,27 +849,25 @@ public sealed class TypeGraphBuilder
         return new TypeRef.Array(element);
     }
 
-    TypeRef BuildObjectRef(SchemaNode schema, string contextHint)
+    TypeRef BuildObjectRef(SchemaNode schema, string contextHint, SchemaNode original, bool hasNull)
     {
         // Empty object → dictionary-style payload if additionalProperties is set, else "any".
-        if (schema.Properties.Count == 0 && schema.AdditionalProperties is not null)
+        if (schema.Properties.Count == 0 && schema.AdditionalProperties is { Kind: not SchemaNodeKind.AlwaysFalse })
         {
             var (addl, _) = ResolveAdditionalProperties(schema, contextHint);
             return addl is null ? TypeRef.Any.Instance : new TypeRef.Dictionary(addl);
         }
 
-        if (schema.Properties.Count == 0) return TypeRef.Any.Instance;
+        if (schema.Properties.Count == 0 && schema.AdditionalProperties == null) return TypeRef.Any.Instance;
 
         // Inline object → mint a new named descriptor and refer to it.
         var inlineName = names.MakeUniqueTypeName(contextHint);
-        refs.Register(schema.Pointer, inlineName);
-        // Reserve the slot first so recursive references to the same pointer don't loop infinitely.
-        descriptors[inlineName] = new OpaqueTypeDescriptor
+        if (!refs.TryResolve(schema.Pointer, out _)) refs.Register(schema.Pointer, inlineName);
+        if (original.AllOf.Count != 0)
         {
-            Name = inlineName,
-            SourcePointer = schema.Pointer,
-            Reason = "inline-object placeholder",
-        };
+            var reference = new TypeRef.Named(inlineName);
+            activeCompositions[original] = hasNull ? TypeRef.MakeNullable(reference) : reference;
+        }
         descriptors[inlineName] = BuildObjectDescriptor(inlineName, schema);
         return new TypeRef.Named(inlineName);
     }
