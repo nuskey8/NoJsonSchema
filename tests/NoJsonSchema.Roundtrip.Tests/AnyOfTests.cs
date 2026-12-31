@@ -414,18 +414,15 @@ public class AnyOfTests
     }
 
     [Theory]
-    [InlineData("""{"$defs":{"Choice":{"anyOf":[{}, {"type":"string"}]}}}""")]
-    [InlineData(
-        """{"$defs":{"Choice":{"anyOf":[{"type":"array","items":{"type":"array","items":{"type":"integer"}}},{"type":"string"}]}}}"""
-    )]
-    [InlineData(
-        """{"$defs":{"Choice":{"anyOf":[{"type":"array","items":{"type":["integer","null"]}},{"type":"string"}]}}}"""
-    )]
-    public void UnsupportedPayloads_AreRejectedInsteadOfLosingData(string schema)
+    [InlineData("""{}""", """{"a":[1,true,null,{"x":"v"}]}""")]
+    [InlineData("""true""", """[false,{"a":2}]""")]
+    [InlineData("""{"type":"array","items":{"type":"array","items":{"type":"integer"}}}""", "[[1,2],[]]")]
+    [InlineData("""{"type":"array","items":{"type":["integer","null"]}}""", "[1,null,3]")]
+    [InlineData("""{"type":"object","additionalProperties":{"type":"object","additionalProperties":{"type":"array","items":{"type":"boolean"}}}}""", """{"a":{"b":[true]}}""")]
+    public void NestedPayloads_RoundTrip(string branch, string json)
     {
-        Assert.Throws<SchemaLoadException>(() =>
-            new GeneratorPipeline().Generate(schema, new GenerationOptions())
-        );
+        var assembly = Compile("""{"$defs":{"Choice":{"anyOf":[BRANCH,{"type":"string"}]}}}""".Replace("BRANCH", branch));
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
     }
 
     [Fact]
