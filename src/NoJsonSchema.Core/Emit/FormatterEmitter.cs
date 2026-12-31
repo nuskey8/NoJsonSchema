@@ -10,7 +10,7 @@ namespace NoJsonSchema.Core.Emit;
 /// </summary>
 public static class FormatterEmitter
 {
-    internal readonly record struct EmitContext(TypeGraph Graph)
+    internal readonly record struct EmitContext(TypeGraph Graph, bool IsRecord)
     {
         public bool IsUnion(string name) => Graph.Types.TryGetValue(name, out var d) && d is UnionTypeDescriptor;
 
@@ -47,7 +47,7 @@ public static class FormatterEmitter
         w.WriteLine();
 
         var formatterName = type.Name + "Formatter";
-        var ctx = new EmitContext(graph);
+        var ctx = new EmitContext(graph, options.TypeStyle == TypeStyle.Record);
 
         // The Formatter is a `static partial class` — purely a function bag. Internal-by-default so
         // it doesn't leak into the user's public surface; the Serializer is the only entry point.
@@ -68,22 +68,27 @@ public static class FormatterEmitter
             EmitPropertyNameFields(w, allProps);
             w.WriteLine();
 
-            if (isStruct)
+            if (isStruct || ctx.IsRecord)
             {
-                EmitStructDeserialize(w, type);
+                EmitImmutableDeserialize(w, type);
                 w.WriteLine();
-                EmitStructReadValue(w, type, allProps, ctx);
-                w.WriteLine();
-                EmitStructSerialize(w, type);
-                w.WriteLine();
-                EmitStructWriteValue(w, type, allProps, ctx);
+                EmitImmutableReadValue(w, type, allProps, ctx);
             }
             else
             {
                 EmitDeserialize(w, type, options);
                 w.WriteLine();
                 EmitReadInto(w, type, allProps, options, ctx);
+            }
+            w.WriteLine();
+            if (isStruct)
+            {
+                EmitStructSerialize(w, type);
                 w.WriteLine();
+                EmitStructWriteValue(w, type, allProps, ctx);
+            }
+            else
+            {
                 EmitSerialize(w, type, options);
                 w.WriteLine();
                 EmitWriteValue(w, type, allProps, options, ctx);
@@ -118,9 +123,14 @@ public static class FormatterEmitter
                 var valueLiteral = EncodeUtf8Literal(b.DiscriminatorValue);
                 using (w.Block($"if (__disc.SequenceEqual({valueLiteral}))"))
                 {
-                    w.WriteLine($"var v = new {b.TypeName}();");
-                    w.WriteLine($"{b.TypeName}Formatter.ReadInto(ref tokenizer, v, options);");
-                    w.WriteLine("return v;");
+                    if (options.TypeStyle == TypeStyle.Record)
+                        w.WriteLine($"return {b.TypeName}Formatter.ReadValue(ref tokenizer, options);");
+                    else
+                    {
+                        w.WriteLine($"var v = new {b.TypeName}();");
+                        w.WriteLine($"{b.TypeName}Formatter.ReadInto(ref tokenizer, v, options);");
+                        w.WriteLine("return v;");
+                    }
                 }
             }
             w.WriteLine("tokenizer.ThrowFormatException(\"Unknown discriminator value '\" + global::System.Text.Encoding.UTF8.GetString(__disc) + \"' on " + type.Name + "\");");
@@ -291,7 +301,17 @@ public static class FormatterEmitter
     }
 
     internal static void EmitReadValueInto(SourceWriter w, PropertyDescriptor p, EmitContext ctx, string? target = null)
-        => EmitReadAssignment(w, p.Type, p.Name, target ?? $"value.{p.Name}", ctx, p.IsNullable || !p.IsRequired);
+    {
+        target ??= $"value.{p.Name}";
+        if (TypeEmitter.TracksPresence(p, ctx.Graph))
+        {
+            using (w.Block("if (tokenizer.TryReadNull())"))
+                w.WriteLine($"{target} = new {TypeEmitter.RenderPropertyType(p, ctx.Graph)}(default);");
+            w.WriteLine("else");
+            using (w.BraceBlock()) EmitReadCoreInto(w, p.Type, p.Name, target, ctx);
+        }
+        else EmitReadAssignment(w, p.Type, p.Name, target, ctx, p.IsNullable || !p.IsRequired);
+    }
 
     static void EmitReadCoreInto(SourceWriter w, TypeRef type, string suffix, string target, EmitContext ctx)
     {
@@ -309,7 +329,7 @@ public static class FormatterEmitter
                 w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
                 break;
 
-            case TypeRef.Named named when ctx.IsStruct(named.Name)
+            case TypeRef.Named named when ctx.IsRecord || ctx.IsStruct(named.Name)
                 || ctx.Graph.Types[named.Name] is ObjectTypeDescriptor { Polymorphic: not null }:
                 w.WriteLine("tokenizer.ReadStartObject();");
                 w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
@@ -442,36 +462,28 @@ public static class FormatterEmitter
 
     static void EmitWriteProperty(SourceWriter w, PropertyDescriptor p, EmitContext ctx)
     {
-        var skipNull = !p.IsRequired || p.IsNullable;
         var inner = Unwrap(p.Type);
-
-        if (skipNull)
+        var accessor = $"value.{p.Name}";
+        if (TypeEmitter.TracksPresence(p, ctx.Graph))
         {
-            using (w.Block($"if (value.{p.Name} is null)"))
-            {
-                w.WriteLine("if (!options.SkipNullProperties)");
-                using (w.BraceBlock())
-                {
-                    w.WriteLine($"w.WritePropertyNameRaw(Name_{p.Name});");
-                    w.WriteLine("w.WriteNull();");
-                }
-            }
-            w.WriteLine("else");
-            using (w.BraceBlock())
+            using (w.Block($"if ({accessor}.IsSpecified)"))
             {
                 w.WriteLine($"w.WritePropertyNameRaw(Name_{p.Name});");
-                // The accessor has type T? for the optional/nullable case. When T is a value type
-                // (primitive, enum, OR a value-object struct from the graph), we must call `.Value`
-                // before forwarding to an `in T` parameter; for reference T the null-branch above
-                // already returned, so the property is non-null at this point.
-                var forceUnwrap = ctx.IsValueTypeReference(inner);
-                EmitWriteCoreValue(w, p, inner, accessor: $"value.{p.Name}", forceUnwrap: forceUnwrap, ctx);
+                EmitWriteElement(w, p, TypeRef.MakeNullable(inner), ctx, accessor + ".Value", 0);
+            }
+        }
+        else if (!p.IsRequired)
+        {
+            using (w.Block($"if ({accessor} is not null || !options.SkipNullProperties)"))
+            {
+                w.WriteLine($"w.WritePropertyNameRaw(Name_{p.Name});");
+                EmitWriteElement(w, p, TypeRef.MakeNullable(inner), ctx, accessor, 0);
             }
         }
         else
         {
             w.WriteLine($"w.WritePropertyNameRaw(Name_{p.Name});");
-            EmitWriteCoreValue(w, p, inner, accessor: $"value.{p.Name}", forceUnwrap: false, ctx);
+            EmitWriteElement(w, p, p.Type, ctx, accessor, 0);
         }
     }
 
@@ -565,7 +577,7 @@ public static class FormatterEmitter
     // Struct path: deserialize into locals then construct via primary ctor; serialize takes 'in T'.
     // ---------------------------------------------------------------------------------------------
 
-    static void EmitStructDeserialize(SourceWriter w, ObjectTypeDescriptor type)
+    static void EmitImmutableDeserialize(SourceWriter w, ObjectTypeDescriptor type)
     {
         using (w.Block($"public static {type.Name} Deserialize(global::System.ReadOnlySpan<byte> utf8Json, NoJsonSerializerOptions options)"))
         {
@@ -575,18 +587,14 @@ public static class FormatterEmitter
         }
     }
 
-    static void EmitStructReadValue(SourceWriter w, ObjectTypeDescriptor type, IReadOnlyList<PropertyDescriptor> properties, EmitContext ctx)
+    static void EmitImmutableReadValue(SourceWriter w, ObjectTypeDescriptor type, IReadOnlyList<PropertyDescriptor> properties, EmitContext ctx)
     {
         using (w.Block($"internal static {type.Name} ReadValue(ref Utf8JsonTokenizer tokenizer, NoJsonSerializerOptions options)"))
         {
             // Local variables for every property; populated in any JSON order.
             foreach (var p in properties)
             {
-                var localType = TypeExpression.Render(p.Type);
-                if (!p.IsRequired || p.IsNullable)
-                {
-                    if (!localType.EndsWith("?", StringComparison.Ordinal)) localType += "?";
-                }
+                var localType = TypeEmitter.RenderPropertyType(p, ctx.Graph);
                 w.WriteLine($"{localType} __v_{p.Name} = default;");
             }
 
@@ -612,7 +620,7 @@ public static class FormatterEmitter
                         {
                             w.WriteLine($"case {group.Key}:");
                             w.Indent();
-                            EmitStructLengthGroup(w, group, ctx, type);
+                            EmitImmutableLengthGroup(w, group, ctx, type);
                             w.WriteLine("break;");
                             w.Outdent();
                         }
@@ -625,18 +633,14 @@ public static class FormatterEmitter
                 }
             }
 
-            // Construct via primary ctor. Parameter order = TypeEmitter's order
-            // (required + non-null first, optionals last) — call by name so we don't depend on the order.
-            var args = new List<string>(properties.Count);
-            foreach (var p in properties)
-            {
-                args.Add($"{NameFactory.EscapeIfReserved(p.Name)}: __v_{p.Name}");
-            }
-            w.WriteLine($"return new {type.Name}({string.Join(", ", args)});");
+            var isStruct = type.Style == TypeStyle.ReadonlyRecordStruct;
+            var separator = isStruct ? ": " : " = ";
+            var args = string.Join(", ", properties.Select(p => $"{NameFactory.EscapeIfReserved(p.Name)}{separator}__v_{p.Name}"));
+            w.WriteLine(isStruct ? $"return new {type.Name}({args});" : $"return new {type.Name} {{ {args} }};");
         }
     }
 
-    static void EmitStructLengthGroup(SourceWriter w, IGrouping<int, PropertyDescriptor> group, EmitContext ctx, ObjectTypeDescriptor type)
+    static void EmitImmutableLengthGroup(SourceWriter w, IGrouping<int, PropertyDescriptor> group, EmitContext ctx, ObjectTypeDescriptor type)
     {
         var first = true;
         foreach (var p in group)

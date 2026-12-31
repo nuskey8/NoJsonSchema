@@ -98,7 +98,8 @@ public class OpenApiRoundtripTests(ITestOutputHelper output)
         var decoded = RoundtripReflection.Deserialize(asm, "BookApi", "Book", bytes);
         var decodedAuthor = bookType.GetProperty("Author")!.GetValue(decoded);
         Assert.Equal("Knuth", authorType.GetProperty("Name")!.GetValue(decodedAuthor));
-        Assert.Null(authorType.GetProperty("Nickname")!.GetValue(decodedAuthor));
+        var nickname = authorType.GetProperty("Nickname")!.GetValue(decodedAuthor)!;
+        Assert.False((bool)nickname.GetType().GetProperty("IsSpecified")!.GetValue(nickname)!);
         Assert.Equal<string[]>(["math", "algorithms"], (string[])bookType.GetProperty("Tags")!.GetValue(decoded)!);
     }
 

@@ -675,4 +675,60 @@ public class AnyOfTests
         const string json = """{"x":1,"y":false}""";
         Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
     }
+
+    [Theory]
+    [InlineData(TypeStyle.Class)]
+    [InlineData(TypeStyle.Record)]
+    [InlineData(TypeStyle.ReadonlyRecordStruct)]
+    public void OptionalNullableProperties_PreservePresence(TypeStyle style)
+    {
+        const string schema = """
+            {"$defs":{"Update":{"type":"object","properties":{
+              "title":{"type":["string","null"]},
+              "count":{"type":["integer","null"]},
+              "choice":{"anyOf":[{"type":"boolean"},{"type":"null"}]},
+              "requiredValue":{"type":["string","null"]}
+            },"required":["requiredValue"]}}}
+            """;
+        var assembly = Compile(schema, new GenerationOptions
+        {
+            Namespace = "AnyOf", TypeStyle = style, UseRequiredModifier = true,
+            ValueObjectTypes = style == TypeStyle.ReadonlyRecordStruct ? ["Update"] : [],
+        });
+        foreach (var json in new[]
+        {
+            """{"requiredValue":null}""",
+            """{"title":null,"count":null,"choice":null,"requiredValue":null}""",
+            """{"title":"new","count":0,"choice":false,"requiredValue":"yes"}""",
+        })
+        {
+            var value = Read(assembly, "Update", json);
+            Assert.Equal(json, Write(assembly, "Update", value));
+            var title = value.GetType().GetProperty("Title")!.GetValue(value)!;
+            Assert.Equal(json.Contains("title"), title.GetType().GetProperty("IsSpecified")!.GetValue(title));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TaggedRecordNames_AreIndependentOfOrder(bool reverse)
+    {
+        const string first = """{"properties":{"kind":{"const":"agent_message_chunk"},"text":{"type":"string"}},"required":["kind","text"]}""";
+        const string second = """{"properties":{"kind":{"const":"state_update"}},"required":["kind"],"allOf":[{"$ref":"#/$defs/State"}]}""";
+        const string template = """
+            {"$defs":{
+              "State":{"anyOf":[{"properties":{"state":{"const":"idle"}},"required":["state"]},{"properties":{"state":{"const":"running"}},"required":["state"]}]},
+              "SessionUpdate":{"anyOf":[CASES]},
+              "Envelope":{"properties":{"updates":{"type":"array","items":{"$ref":"#/$defs/SessionUpdate"}}},"required":["updates"]}
+            }}
+            """;
+        var assembly = Compile(template.Replace("CASES", reverse ? second + "," + first : first + "," + second),
+            new GenerationOptions { Namespace = "AnyOf", TypeStyle = TypeStyle.Record, UseRequiredModifier = true });
+        Assert.NotNull(assembly.GetType("AnyOf.AgentMessageChunkSessionUpdate"));
+        Assert.NotNull(assembly.GetType("AnyOf.StateUpdateSessionUpdate"));
+        Assert.NotNull(assembly.GetType("AnyOf.IdleStateUpdateSessionUpdate"));
+        const string json = """{"updates":[{"kind":"agent_message_chunk","text":"hi"},{"state":"idle","kind":"state_update"}]}""";
+        Assert.Equal(json, Write(assembly, "Envelope", Read(assembly, "Envelope", json)));
+    }
 }

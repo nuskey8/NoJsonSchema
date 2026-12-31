@@ -26,6 +26,8 @@ public static class SerializerEmitter
         w.WriteLine($"namespace {options.Namespace};");
         w.WriteLine();
 
+        if (graph.Types.Values.OfType<ObjectTypeDescriptor>().Any(t => t.Properties.Any(p => TypeEmitter.TracksPresence(p, graph))))
+            w.WriteLine(SerializerTemplate.Optional);
         w.WriteLine(SerializerTemplate.SharedDefinitions);
         w.WriteLine();
 

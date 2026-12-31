@@ -379,16 +379,33 @@ public sealed class TypeGraphBuilder
             var isNull = branch.Ref is null && branch.AllOf.Count == 0 && branch.OneOf.Count == 0
                 && branch.AnyOf.Count == 0 && branch.Not is null
                 && branch.Types.Count == 1 && branch.Types[0] == JsonSchemaType.Null;
-            var type = isNull ? null : BuildTypeRef(branch, caseName + "Value");
+            // A nested intersection may distribute the outer tag over all of its alternatives.
+            var source = branch.AnyOf.Count > 0 ? alternative : branch;
+            var tags = new List<(string Key, string Value)>();
+            var hint = name;
+            foreach (var (key, property) in source.Properties.Reverse())
+            {
+                var resolved = property.AllOf.Count == 0 ? property : composition.Normalize(property);
+                if (resolved.Const is JsonValue.String literal && source.Required.Contains(key))
+                {
+                    tags.Add((key, literal.Value));
+                    var prefix = NameFactory.ToTypeIdentifier(literal.Value);
+                    if (!hint.StartsWith(prefix, StringComparison.Ordinal)) hint = prefix + hint;
+                }
+                else if (resolved.Types.Count == 1 && resolved.Types[0] == JsonSchemaType.Null)
+                    hint = "No" + NameFactory.ToTypeIdentifier(key) + hint;
+            }
+            if (source.Not != null && SchemaComposition.ExcludedTags(source).Count > 0)
+                hint = "Other" + hint;
+            var type = isNull ? null : BuildTypeRef(branch, hint == name ? caseName + "Value" : hint);
             if (type is TypeRef.Any && branch.Types.Contains(JsonSchemaType.Object))
                 type = new TypeRef.Dictionary(TypeRef.Any.Instance);
             if (type != null) type = MaterializeAny(type);
             if (type is TypeRef.Unsupported)
                 throw new SchemaLoadException("anyOf requires typed branches supported by the generator.", branch.Pointer);
-            var tag = branch.Properties.FirstOrDefault(p => p.Value.Const is JsonValue.String && branch.Required.Contains(p.Key));
             cases.Add(new UnionCase(caseName, type)
             {
-                Tag = tag.Value?.Const is JsonValue.String literal ? (tag.Key, literal.Value) : null,
+                Tags = tags,
                 ExcludedTags = SchemaComposition.ExcludedTags(alternative),
                 IsFallback = type == arbitraryJson && type != null,
             });

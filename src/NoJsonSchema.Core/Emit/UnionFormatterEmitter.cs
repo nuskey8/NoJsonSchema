@@ -7,7 +7,7 @@ public static class UnionFormatterEmitter
     public static string Emit(UnionTypeDescriptor type, TypeGraph graph, GenerationOptions options)
     {
         var w = new SourceWriter();
-        var ctx = new FormatterEmitter.EmitContext(graph);
+        var ctx = new FormatterEmitter.EmitContext(graph, options.TypeStyle == TypeStyle.Record);
         TypeEmitter.WriteFileHeader(w);
         w.WriteLine("using System;");
         w.WriteLine($"namespace {options.Namespace};");
@@ -32,7 +32,7 @@ public static class UnionFormatterEmitter
                 var tags = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var branch in type.Cases)
                 {
-                    if (branch.Tag is { } tag) RegisterTag(tag.Key);
+                    foreach (var tag in branch.Tags) RegisterTag(tag.Key);
                     foreach (var excluded in branch.ExcludedTags) RegisterTag(excluded.Key);
                 }
 
@@ -53,7 +53,7 @@ public static class UnionFormatterEmitter
                 foreach (var branch in type.Cases)
                 {
                     var condition = UnionTokenCondition(branch.Type, graph);
-                    if (branch.Tag is { } tag)
+                    foreach (var tag in branch.Tags)
                         condition = $"({condition}) && {tags[tag.Key]}.SequenceEqual({FormatterEmitter.EncodeUtf8Literal(tag.Value)})";
                     foreach (var excluded in branch.ExcludedTags)
                         condition = $"({condition}) && !{tags[excluded.Key]}.SequenceEqual({FormatterEmitter.EncodeUtf8Literal(excluded.Value)})";
@@ -63,7 +63,7 @@ public static class UnionFormatterEmitter
                         {
                             w.WriteLine($"var candidate = Read{branch.Name}(ref tokenizer, options);");
                             if (branch.IsFallback) w.WriteLine("tokenizer.MatchPenalty++;");
-                            if (branch.Tag == null && branch.Type is TypeRef.Named named && graph.Types[named.Name] is ObjectTypeDescriptor obj)
+                            if (branch.Tags.Count == 0 && branch.Type is TypeRef.Named named && graph.Types[named.Name] is ObjectTypeDescriptor obj)
                                 foreach (var property in obj.Properties.Where(p => p.IsRequired))
                                     w.WriteLine($"if (!original.HasProperty({FormatterEmitter.EncodeUtf8Literal(property.JsonName)})) tokenizer.MatchPenalty++;");
                             w.WriteLine("if (tokenizer.MatchPenalty == original.MatchPenalty) return candidate;");

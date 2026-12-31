@@ -12,7 +12,7 @@ public static class TypeEmitter
     {
         if (type.Style == TypeStyle.ReadonlyRecordStruct)
         {
-            return EmitRecordStruct(type, options);
+            return EmitRecordStruct(type, graph, options);
         }
         return EmitClassOrRecord(type, graph, options);
     }
@@ -32,7 +32,7 @@ public static class TypeEmitter
             : " : " + NameFactory.EscapeIfReserved(type.BaseTypeName);
         using (w.Block($"public {modifier}{keyword} {NameFactory.EscapeIfReserved(type.Name)}{inheritance}"))
         {
-            if (options.UseRequiredModifier && HasAnyRequired(type))
+            if (options.TypeStyle != TypeStyle.Record && options.UseRequiredModifier && HasAnyRequired(type))
             {
                 EmitSetsRequiredMembersCtor(w, type);
                 if (type.Properties.Count > 0) w.WriteLine();
@@ -75,7 +75,7 @@ public static class TypeEmitter
     /// Required + non-null parameters come first; everything else is given a default so callers can
     /// construct it with positional args even when the schema marks a field optional.
     /// </summary>
-    static string EmitRecordStruct(ObjectTypeDescriptor type, GenerationOptions options)
+    static string EmitRecordStruct(ObjectTypeDescriptor type, TypeGraph graph, GenerationOptions options)
     {
         var w = new SourceWriter();
         WriteFileHeader(w);
@@ -103,12 +103,12 @@ public static class TypeEmitter
         var parts = new List<string>(ordered.Count);
         foreach (var (p, isRequired) in ordered)
         {
-            var typeExpr = RenderPropertyType(p);
+            var typeExpr = RenderPropertyType(p, graph);
             var paramName = NameFactory.EscapeIfReserved(p.Name);
             var paramDecl = $"{typeExpr} {paramName}";
             if (!isRequired)
             {
-                paramDecl += " = " + DefaultLiteral(p);
+                paramDecl += " = default";
             }
             parts.Add(paramDecl);
         }
@@ -116,16 +116,6 @@ public static class TypeEmitter
         var paramList = string.Join(", ", parts);
         w.WriteLine($"public readonly partial record struct {NameFactory.EscapeIfReserved(type.Name)}({paramList});");
         return w.ToString();
-    }
-
-    static string DefaultLiteral(PropertyDescriptor p)
-    {
-        // Nullable annotation already appended in RenderPropertyType for optional/nullable values.
-        if (p.IsNullable || !p.IsRequired)
-        {
-            return TypeExpression.IsValueType(p.Type) ? "default" : "null";
-        }
-        return "default";
     }
 
     internal static void WriteFileHeader(SourceWriter w)
@@ -157,7 +147,7 @@ public static class TypeEmitter
     static void EmitProperty(SourceWriter w, PropertyDescriptor p, TypeStyle style, GenerationOptions options, TypeGraph graph)
     {
         EmitXmlDoc(w, p.Description);
-        var typeExpr = RenderPropertyType(p);
+        var typeExpr = RenderPropertyType(p, graph);
         var name = NameFactory.EscapeIfReserved(p.Name);
         var accessors = style == TypeStyle.Record ? "{ get; init; }" : "{ get; set; }";
         var hiding = p.HidesBaseProperty ? "new " : "";
@@ -202,10 +192,19 @@ public static class TypeEmitter
     }
 
 
-    static string RenderPropertyType(PropertyDescriptor p)
+    internal static bool TracksPresence(PropertyDescriptor p, TypeGraph graph) =>
+        !p.IsRequired && (p.IsNullable || AcceptsNull(p.Type, graph));
+
+    static bool AcceptsNull(TypeRef? type, TypeGraph graph) =>
+        type is null or TypeRef.Nullable || (type is TypeRef.Named named
+            && graph.Types.TryGetValue(named.Name, out var descriptor) && descriptor is UnionTypeDescriptor union
+            && union.Cases.Any(c => AcceptsNull(c.Type, graph)));
+
+    internal static string RenderPropertyType(PropertyDescriptor p, TypeGraph graph)
     {
         var expr = TypeExpression.Render(p.Type);
         if (p.IsRequired && !p.IsNullable) return expr;
-        return expr.EndsWith("?", StringComparison.Ordinal) ? expr : expr + "?";
+        if (!expr.EndsWith("?", StringComparison.Ordinal)) expr += "?";
+        return TracksPresence(p, graph) ? $"Optional<{expr}>" : expr;
     }
 }
