@@ -479,6 +479,64 @@ public class AnyOfTests
         Assert.Throws<SchemaLoadException>(() => new GeneratorPipeline().Generate(schema, new GenerationOptions()));
     }
 
+    [Fact]
+    public void InlineAllOfReference_ExcludesNull()
+    {
+        const string schema = """
+            {"$defs":{
+              "Base":{"type":"object","properties":{"name":{"type":"string"}}},
+              "Choice":{"anyOf":[{"type":"object","properties":{"type":{"type":"string"}},"allOf":[{"$ref":"#/$defs/Base","not":{"type":"null"}}]},{"type":"null"}]}
+            }}
+            """;
+        var assembly = Compile(schema);
+        const string json = """{"name":"agent","type":"http"}""";
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
+    }
+
+    [Fact]
+    public void AllOf_RemovesNullFromNullableReference()
+    {
+        var assembly = Compile("""
+            {"$defs":{
+              "Maybe":{"anyOf":[{"type":"integer"},{"type":"null"}]},
+              "Choice":{"allOf":[{"$ref":"#/$defs/Maybe"},{"not":{"type":"null"}}]}
+            }}
+            """);
+        Assert.Equal("42", Write(assembly, "Choice", Read(assembly, "Choice", "42")));
+        Assert.Throws<TargetInvocationException>(() => Read(assembly, "Choice", "null"));
+        Assert.Throws<SchemaLoadException>(() => Compile("""{"allOf":[{"not":{"type":"string"}}]}"""));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DiscriminatedOneOf_InsideAnyOf_RoundTrips(bool inline)
+    {
+        const string pet = """
+            {"discriminator":{"propertyName":"kind","mapping":{"猫cat":"#/$defs/Cat","dog":"#/$defs/Dog"}},
+             "oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}]}
+            """;
+        var schema = """
+            {"$defs":{
+              PET_DEFINITION
+              "Cat":{"properties":{"kind":{"type":"string"},"purrs":{"type":"boolean"}}},
+              "Dog":{"properties":{"kind":{"type":"string"},"age":{"type":"integer"}}},
+              "Choice":{"anyOf":[PET_BRANCH,{"type":"string"}]},
+              "Envelope":{"properties":{"pets":{"type":"array","items":{"$ref":"#/$defs/Choice"}}}}
+            }}
+            """.Replace("PET_DEFINITION", inline ? "" : "\"Pet\":" + pet + ",")
+               .Replace("PET_BRANCH", inline ? pet : """{"allOf":[{"$ref":"#/$defs/Pet"}]}""");
+        var assembly = Compile(schema, new GenerationOptions { Namespace = "AnyOf", IncludedTypes = ["Envelope"] });
+        const string json = """{"pets":[{"kind":"dog","age":2},"unknown",{"kind":"猫cat","purrs":true}]}""";
+        Assert.Equal(json, Write(assembly, "Envelope", Read(assembly, "Envelope", json)));
+        var escaped = Read(assembly, "Choice", """{"age":2,"kind":"d\u006fg"}""");
+        Assert.Equal("""{"kind":"dog","age":2}""", Write(assembly, "Choice", escaped));
+        var unicode = Read(assembly, "Choice", """{"kind":"猫\u0063at","purrs":true}""");
+        Assert.Equal("""{"kind":"猫cat","purrs":true}""", Write(assembly, "Choice", unicode));
+        Assert.Throws<TargetInvocationException>(() => Read(assembly, "Choice", """{"kind":"bird"}"""));
+        Assert.Throws<TargetInvocationException>(() => Read(assembly, "Choice", """{"nested":{"kind":"猫cat"}}"""));
+    }
+
     [Theory]
     [InlineData("type", "type", """{"type":"a"}""")]
     [InlineData("foo-bar", "foo_bar", """{"foo-bar":"a","foo_bar":"b"}""")]
@@ -521,6 +579,22 @@ public class AnyOfTests
         var assembly = Compile("""{"type":"string","anyOf":[{"type":"string"},{"type":"integer"}]}""");
         Assert.Equal("\"text\"", Write(assembly, "Root", Read(assembly, "Root", "\"text\"")));
         Assert.Throws<TargetInvocationException>(() => Read(assembly, "Root", "1"));
+    }
+
+    [Fact]
+    public void MultipleReferencesAndNestedChoices_MergeRequiredProperties()
+    {
+        const string schema = """
+        {"$defs":{
+          "Choice":{"allOf":[{"$ref":"#/$defs/A"},{"allOf":[{"$ref":"#/$defs/B"}]}],
+            "anyOf":[{"properties":{"left":{"type":"string"}}},{"properties":{"right":{"type":"integer"}}}]},
+          "A":{"type":"object","properties":{"id":{"type":"number"}},"required":["id"]},
+          "B":{"properties":{"id":{"type":"integer"},"name":{"type":"string"}},"required":["name"]}
+        }}
+        """;
+        var assembly = Compile(schema);
+        const string json = """{"id":42,"name":"test","right":3}""";
+        Assert.Equal(json, Write(assembly, "Choice", Read(assembly, "Choice", json)));
     }
 
     [Fact]

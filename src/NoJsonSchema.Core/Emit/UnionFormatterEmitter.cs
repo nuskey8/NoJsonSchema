@@ -26,15 +26,62 @@ public static class UnionFormatterEmitter
             {
                 w.WriteLine("var token = tokenizer.PeekToken();");
                 w.WriteLine("var original = tokenizer;");
+                w.WriteLine("var best = original;");
+                w.WriteLine($"var match = default({type.Name});");
+                w.WriteLine("var found = false;");
+                var tags = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var branch in type.Cases)
                 {
-                    using (w.Block($"if ({UnionTokenCondition(branch.Type, graph)})"))
+                    if (branch.Tag is { } tag) RegisterTag(tag.Key);
+                    foreach (var excluded in branch.ExcludedTags) RegisterTag(excluded.Key);
+                }
+
+                void RegisterTag(string key)
+                {
+                    if (tags.ContainsKey(key)) return;
+                    var local = "tag" + tags.Count;
+                    tags.Add(key, local);
+                    w.WriteLine($"ReadOnlySpan<byte> {local} = default;");
+                    using (w.Block("if (token == (byte)'{')"))
+                    {
+                        w.WriteLine("tokenizer.ReadStartObject();");
+                        w.WriteLine($"tokenizer.TryPeekDiscriminator({FormatterEmitter.EncodeUtf8Literal(key)}, out {local});");
+                        w.WriteLine("tokenizer = original;");
+                    }
+                }
+
+                foreach (var branch in type.Cases)
+                {
+                    var condition = UnionTokenCondition(branch.Type, graph);
+                    if (branch.Tag is { } tag)
+                        condition = $"({condition}) && {tags[tag.Key]}.SequenceEqual({FormatterEmitter.EncodeUtf8Literal(tag.Value)})";
+                    foreach (var excluded in branch.ExcludedTags)
+                        condition = $"({condition}) && !{tags[excluded.Key]}.SequenceEqual({FormatterEmitter.EncodeUtf8Literal(excluded.Value)})";
+                    using (w.Block($"if ({condition})"))
                     {
                         using (w.Block("try"))
-                            w.WriteLine($"return Read{branch.Name}(ref tokenizer, options);");
-                        using (w.Block("catch (NoJsonFormatException)"))
-                            w.WriteLine("tokenizer = original;");
+                        {
+                            w.WriteLine($"var candidate = Read{branch.Name}(ref tokenizer, options);");
+                            if (branch.IsFallback) w.WriteLine("tokenizer.MatchPenalty++;");
+                            if (branch.Tag == null && branch.Type is TypeRef.Named named && graph.Types[named.Name] is ObjectTypeDescriptor obj)
+                                foreach (var property in obj.Properties.Where(p => p.IsRequired))
+                                    w.WriteLine($"if (!original.HasProperty({FormatterEmitter.EncodeUtf8Literal(property.JsonName)})) tokenizer.MatchPenalty++;");
+                            w.WriteLine("if (tokenizer.MatchPenalty == original.MatchPenalty) return candidate;");
+                            using (w.Block("if (!found || tokenizer.MatchPenalty < best.MatchPenalty)"))
+                            {
+                                w.WriteLine("found = true;");
+                                w.WriteLine("best = tokenizer;");
+                                w.WriteLine("match = candidate;");
+                            }
+                        }
+                        w.WriteLine("catch (NoJsonFormatException) { }");
+                        w.WriteLine("tokenizer = original;");
                     }
+                }
+                using (w.Block("if (found)"))
+                {
+                    w.WriteLine("tokenizer = best;");
+                    w.WriteLine("return match;");
                 }
                 w.WriteLine($"tokenizer.ThrowFormatException(\"No anyOf branch matched {type.Name}\");");
                 w.WriteLine("return default!;");

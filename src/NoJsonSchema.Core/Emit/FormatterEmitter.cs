@@ -55,7 +55,7 @@ public static class FormatterEmitter
         {
             using (w.Block($"static partial class {NameFactory.EscapeIfReserved(formatterName)}"))
             {
-                EmitPolymorphicBody(w, type);
+                EmitPolymorphicBody(w, type, options);
             }
             return w.ToString();
         }
@@ -97,7 +97,7 @@ public static class FormatterEmitter
     // Polymorphic dispatch: peek a discriminator field, then forward to the matching branch.
     // ---------------------------------------------------------------------------------------------
 
-    static void EmitPolymorphicBody(SourceWriter w, ObjectTypeDescriptor type)
+    static void EmitPolymorphicBody(SourceWriter w, ObjectTypeDescriptor type, GenerationOptions options)
     {
         var poly = type.Polymorphic!;
         var discLiteral = EncodeUtf8Literal(EscapeJsonString(poly.DiscriminatorJsonName));
@@ -108,10 +108,14 @@ public static class FormatterEmitter
         {
             w.WriteLine("var tokenizer = new Utf8JsonTokenizer(utf8Json);");
             w.WriteLine("tokenizer.ReadStartObject();");
-            w.WriteLine($"if (!tokenizer.TryPeekDiscriminator(DiscriminatorName, out var __disc)) tokenizer.ThrowFormatException(\"Missing discriminator '{poly.DiscriminatorJsonName}' on " + type.Name + "\");");
+            w.WriteLine("return ReadValue(ref tokenizer, options);");
+        }
+        using (w.Block($"internal static {type.Name} ReadValue(ref Utf8JsonTokenizer tokenizer, NoJsonSerializerOptions options)"))
+        {
+            w.WriteLine($"if (!tokenizer.TryPeekDiscriminator(DiscriminatorName, out var __disc)) tokenizer.ThrowFormatException(\"Missing discriminator '{EscapeJsonString(poly.DiscriminatorJsonName)}' on " + type.Name + "\");");
             foreach (var b in poly.Branches)
             {
-                var valueLiteral = EncodeUtf8Literal(EscapeJsonString(b.DiscriminatorValue));
+                var valueLiteral = EncodeUtf8Literal(b.DiscriminatorValue);
                 using (w.Block($"if (__disc.SequenceEqual({valueLiteral}))"))
                 {
                     w.WriteLine($"var v = new {b.TypeName}();");
@@ -124,7 +128,8 @@ public static class FormatterEmitter
         }
 
         w.WriteLine();
-        using (w.Block($"public static void Serialize(global::System.Buffers.IBufferWriter<byte> writer, in {type.Name} value, NoJsonSerializerOptions options)"))
+        EmitSerialize(w, type, options);
+        using (w.Block($"internal static void WriteValue(ref Utf8JsonBufferWriter w, {type.Name} value, NoJsonSerializerOptions options)"))
         {
             // Plain if-is chain — easier to read at a glance than `switch (value) { case ... }`.
             // JIT folds the type checks just as efficiently for sealed branches.
@@ -132,7 +137,7 @@ public static class FormatterEmitter
             {
                 using (w.Block($"if (value is {b.TypeName} __sub_{b.TypeName})"))
                 {
-                    w.WriteLine($"{b.TypeName}Formatter.Serialize(writer, __sub_{b.TypeName}, options);");
+                    w.WriteLine($"{b.TypeName}Formatter.WriteValue(ref w, __sub_{b.TypeName}, options);");
                     w.WriteLine("return;");
                 }
             }
@@ -280,6 +285,7 @@ public static class FormatterEmitter
         else
         {
             w.WriteLine("if (options.StrictExtraProperties) tokenizer.ThrowFormatException(\"Unknown property '\" + global::System.Text.Encoding.UTF8.GetString(__name) + \"'\");");
+            w.WriteLine("tokenizer.MatchPenalty++;");
             w.WriteLine("tokenizer.SkipValue();");
         }
     }
@@ -303,7 +309,8 @@ public static class FormatterEmitter
                 w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer);");
                 break;
 
-            case TypeRef.Named named when ctx.IsStruct(named.Name):
+            case TypeRef.Named named when ctx.IsStruct(named.Name)
+                || ctx.Graph.Types[named.Name] is ObjectTypeDescriptor { Polymorphic: not null }:
                 w.WriteLine("tokenizer.ReadStartObject();");
                 w.WriteLine($"{target} = {ctx.FormatterName(named.Name)}.ReadValue(ref tokenizer, options);");
                 break;
@@ -695,7 +702,7 @@ public static class FormatterEmitter
     /// Renders <paramref name="rawAscii"/> as a C# UTF-8 string literal (e.g. <c>"foo"u8</c>).
     /// All characters must already be safe (the caller is responsible for JSON-escaping).
     /// </summary>
-    static string EncodeUtf8Literal(string rawAscii)
+    internal static string EncodeUtf8Literal(string rawAscii)
     {
         var sb = new StringBuilder(rawAscii.Length + 4);
         sb.Append('"');

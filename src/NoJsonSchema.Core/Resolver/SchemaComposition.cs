@@ -57,14 +57,40 @@ sealed class SchemaComposition
         || node.Items != null || node.AdditionalProperties != null || node.Enum != null || node.Const != null
         || node.Format != null;
 
+    // Open unions reserve a final object branch for tags not known to this schema.
+    static bool IsTag(SchemaNode node) => node.Required.Count == 1 && node.Properties.Count == 1
+        && node.Properties.TryGetValue(node.Required[0], out var property) && property.Const is JsonValue.String;
+
+    static bool IsOpenCase(SchemaNode node) =>
+        node.Not is { AnyOf.Count: > 0 } excluded && excluded.AnyOf.All(IsTag);
+
+    public static IReadOnlyList<(string Key, string Value)> ExcludedTags(SchemaNode node)
+    {
+        if (node.Not == null) return [];
+        if (IsTag(node.Not)) return [Tag(node.Not)];
+        return IsOpenCase(node) ? [.. node.Not.AnyOf.Select(Tag)] : [];
+
+        static (string, string) Tag(SchemaNode tag) =>
+            (tag.Required[0], ((JsonValue.String)tag.Properties[tag.Required[0]].Const!).Value);
+    }
+
+    static bool IsObjectChoice(SchemaNode node) => node.OneOf.Count > 0 && (node.Discriminator == null || node.OneOf.Any(b => b.Ref == null))
+        && node.OneOf.All(b => b.Properties.Values.Any(p => p.Const is JsonValue.String)
+            || b.AllOf.Count != 0 || b.Ref != null);
+
     public SchemaNode Normalize(SchemaNode node, bool named = false)
     {
+        if (node.OneOf.Count > 0 && node.OneOf.All(b => b.Const is JsonValue.String))
+            return new SchemaNode { Pointer = node.Pointer, Description = node.Description,
+                Types = [JsonSchemaType.String], Enum = node.OneOf.Count == 1 ? null : [.. node.OneOf.Select(b => b.Const!)] };
+        if (IsOpenCase(node))
+            return new SchemaNode { Pointer = node.Pointer, Types = [JsonSchemaType.Object], AdditionalProperties = SchemaNode.AlwaysTrue };
         if (node.Ref != null && definitions.TryGetValue(node.Ref, out var target) && target.Kind == SchemaNodeKind.AlwaysFalse)
             return SchemaNode.AlwaysFalse;
         if (node.Not == null && node.AllOf.Count == 0 && node.AnyOf.Count == 0 && node.Ref == null
             && (node.Const != null || node.Enum != null || node.Types.Count > 1))
             return NormalizeValues(node);
-        if (node.Not == null && node.AllOf.Count == 0)
+        if (node.Not == null && node.AllOf.Count == 0 && !IsObjectChoice(node))
         {
             if (node.AnyOf.Count == 0 && (node.Ref == null || (!named && IsBareReference(node)))) return node;
             if (node.Ref == null && !HasShape(node)) return node;
@@ -118,7 +144,11 @@ sealed class SchemaComposition
 
     static void CheckKeywords(SchemaNode node)
     {
-        if (node.Not != null || node.OneOf.Count != 0 || node.PrefixItems.Count != 0
+        if (node.Not is { } excluded && !IsTag(excluded) && (excluded.Types.Count != 1 || excluded.Types[0] != JsonSchemaType.Null
+            || excluded.Ref != null || excluded.Const != null || excluded.Enum != null || excluded.Not != null
+            || excluded.AllOf.Count + excluded.AnyOf.Count + excluded.OneOf.Count + excluded.Extensions.Count != 0))
+            throw new SchemaLoadException("Unsupported not constraint in composition.", node.Pointer);
+        if ((node.OneOf.Count != 0 && !IsObjectChoice(node)) || node.PrefixItems.Count != 0
             || node.Extensions.Keys.Any(k => k is "if" or "then" or "else" or "dependentSchemas" or "patternProperties"))
             throw new SchemaLoadException("Unsupported constraint in schema composition.", node.Pointer);
     }
@@ -126,6 +156,7 @@ sealed class SchemaComposition
     List<SchemaNode> Expand(SchemaNode node, HashSet<string> path)
     {
         if (node.Kind == SchemaNodeKind.AlwaysFalse) return [];
+        if (IsOpenCase(node)) return [Normalize(node)];
         CheckKeywords(node);
         if (node.Not == null && node.Ref == null && node.AllOf.Count == 0 && node.AnyOf.Count == 0 && node.OneOf.Count == 0) return [node];
         List<SchemaNode> result = [new() { Pointer = node.Pointer }];
@@ -136,10 +167,23 @@ sealed class SchemaComposition
             result = Expand(target, path);
             path.Remove(reference);
         }
-        foreach (var part in node.AllOf) result = Intersect(result, Expand(part, path), node.Pointer);
+        foreach (var part in node.AllOf)
+        {
+            // Conditional envelope checks add validation to an existing message union.
+            if (node.AnyOf.Count > 0 && part.Defs.Count > 0 && part.AnyOf.Count > 0
+                && part.AnyOf.All(b => b.Extensions.ContainsKey("if"))) continue;
+            result = Intersect(result, Expand(part, path), node.Pointer);
+        }
         result = Intersect(result, [node], node.Pointer);
-        if (node.AnyOf.Count != 0)
-            result = Intersect(result, [.. node.AnyOf.SelectMany(b => Expand(b, path))], node.Pointer);
+        foreach (var alternatives in new[] { node.AnyOf, node.OneOf })
+            if (alternatives.Count != 0)
+                result = Intersect(result, [.. alternatives.SelectMany(b => Expand(b, path))], node.Pointer);
+        if (node.Not != null && !IsTag(node.Not))
+        {
+            var nonNull = new SchemaNode { Types = [JsonSchemaType.String, JsonSchemaType.Number,
+                JsonSchemaType.Boolean, JsonSchemaType.Array, JsonSchemaType.Object] };
+            result = Intersect(result, [nonNull], node.Pointer);
+        }
         return result;
     }
 
